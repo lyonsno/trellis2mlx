@@ -310,18 +310,10 @@ def extract_features(image_path: str, image_size: int = 512, weights_path: str =
     Returns:
         [1, 1029, 1024] feature tensor.
     """
-    import os
-
     if weights_path is None:
-        weights_path = os.path.expanduser(
-            "~/.cache/huggingface/hub/models--facebook--dinov3-vitl16-pretrain-lvd1689m/"
-            "snapshots/"
-        )
-        # Find the snapshot directory
-        if os.path.isdir(weights_path):
-            snapshots = [d for d in os.listdir(weights_path) if not d.startswith(".")]
-            if snapshots:
-                weights_path = os.path.join(weights_path, snapshots[0])
+        from ..production_model_loader import default_dinov3_checkpoint_path
+
+        weights_path = default_dinov3_checkpoint_path()
 
     # Load and preprocess image
     img = Image.open(image_path).convert("RGB")

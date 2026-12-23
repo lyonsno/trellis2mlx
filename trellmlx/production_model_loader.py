@@ -8,8 +8,11 @@ stage-handle context.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Callable, Mapping, Protocol, Sequence
+
+from huggingface_hub.constants import HF_HUB_CACHE
 
 from .interleaved_generation import StageArtifactValue
 from .interleaved_production import (
@@ -53,7 +56,7 @@ class ModelQuantizer(Protocol):
         """Quantize a model in-place."""
 
 
-HF_CACHE_ROOT = Path("~/.cache/huggingface/hub").expanduser()
+HF_CACHE_ROOT = Path(HF_HUB_CACHE).expanduser()
 TRELLIS_4B_SNAPSHOT = "af44b45f2e35a493886929c6d786e563ec68364d"
 TRELLIS_IMAGE_LARGE_SNAPSHOT = "25e0d31ffbebe4b5a97464dd851910efc3002d96"
 
@@ -227,22 +230,16 @@ def build_trellis_production_default_checkpoint_paths(
     """Return generate.py-style local checkpoint paths for production roles."""
 
     cache_root = Path(hf_cache_root).expanduser() if hf_cache_root is not None else HF_CACHE_ROOT
-    trellis_4b_ckpts = (
-        cache_root
-        / "models--microsoft--TRELLIS.2-4B"
-        / "snapshots"
-        / TRELLIS_4B_SNAPSHOT
-        / "ckpts"
-    )
-    trellis_large_ckpts = (
-        cache_root
-        / "models--microsoft--TRELLIS-image-large"
-        / "snapshots"
-        / TRELLIS_IMAGE_LARGE_SNAPSHOT
-        / "ckpts"
-    )
+    trellis_4b_ckpts = _cached_snapshot(
+        cache_root / "models--microsoft--TRELLIS.2-4B", TRELLIS_4B_SNAPSHOT,
+        _TRELLIS_4B_CHECKPOINT_FILES,
+    ) / "ckpts"
+    trellis_large_ckpts = _cached_snapshot(
+        cache_root / "models--microsoft--TRELLIS-image-large", TRELLIS_IMAGE_LARGE_SNAPSHOT,
+        _TRELLIS_IMAGE_LARGE_CHECKPOINT_FILES,
+    ) / "ckpts"
     paths: dict[str, str] = {
-        "dinov3_image_encoder": _default_dinov3_checkpoint_path(cache_root),
+        "dinov3_image_encoder": default_dinov3_checkpoint_path(cache_root),
         **{
             role_id: str(trellis_4b_ckpts / filename)
             for role_id, filename in _TRELLIS_4B_CHECKPOINT_FILES.items()
@@ -258,19 +255,49 @@ def build_trellis_production_default_checkpoint_paths(
     return paths
 
 
-def _default_dinov3_checkpoint_path(cache_root: Path) -> str:
-    snapshots_root = (
-        cache_root
-        / "models--facebook--dinov3-vitl16-pretrain-lvd1689m"
-        / "snapshots"
-    )
-    if snapshots_root.is_dir():
-        snapshots = sorted(
-            path for path in snapshots_root.iterdir() if path.is_dir() and not path.name.startswith(".")
-        )
-        if snapshots:
-            return str(snapshots[0])
-    return str(snapshots_root)
+def _cached_snapshot(
+    repo: Path, pinned: str | None = None, checkpoints: Mapping[str, str] | None = None
+) -> Path:
+    """Resolve one local revision per repo without fetching or mixing weights."""
+    snapshots = repo / "snapshots"
+
+    def has_weights(path: Path) -> bool:
+        if checkpoints:
+            return all((path / "ckpts" / name).is_file() for name in checkpoints.values())
+        return any(p.is_file() for p in path.glob("*.safetensors"))
+
+    # Preserve existing complete TRELLIS installs even after a partial download.
+    if pinned and has_weights(snapshots / pinned):
+        return snapshots / pinned
+
+    main = None
+    ref = repo / "refs" / "main"
+    if ref.is_file():
+        revision = ref.read_text().strip()
+        if re.fullmatch(r"[0-9a-f]{40}", revision) and (snapshots / revision).is_dir():
+            main = snapshots / revision
+            if has_weights(main):
+                return main
+
+    # Downloads by commit hash need not create refs/main.
+    if snapshots.is_dir():
+        candidates = [p for p in snapshots.iterdir() if p.is_dir() and not p.name.startswith(".")]
+        if len(candidates) == 1:
+            return candidates[0]
+        complete = [p for p in candidates if has_weights(p)]
+        if len(complete) == 1:
+            return complete[0]
+
+    # A partial cache may suffice for a subset of stages. Explicit paths can
+    # also override these defaults before any models are opened.
+    if main:
+        return main
+    return snapshots / pinned if pinned else snapshots
+
+
+def default_dinov3_checkpoint_path(cache_root: Path = HF_CACHE_ROOT) -> str:
+    repo = cache_root / "models--facebook--dinov3-vitl16-pretrain-lvd1689m"
+    return str(_cached_snapshot(repo))
 
 
 def _build_role_factory(

@@ -31,27 +31,21 @@ def main():
     from trellmlx.models.sparse_structure_flow import SparseStructureFlowModel
     from trellmlx.models.sparse_structure_decoder import SparseStructureDecoder
     from trellmlx.models.slat_flow import SLatFlowModel
+    from trellmlx.production_model_loader import build_trellis_production_default_checkpoint_paths
     from trellmlx.weight_loader import load_weights
     from trellmlx.samplers import flow_euler_sample
 
-    HF_BASE = os.path.expanduser(
-        "~/.cache/huggingface/hub/models--microsoft--TRELLIS.2-4B/"
-        "snapshots/af44b45f2e35a493886929c6d786e563ec68364d/ckpts/"
-    )
-    HF_LARGE = os.path.expanduser(
-        "~/.cache/huggingface/hub/models--microsoft--TRELLIS-image-large/"
-        "snapshots/25e0d31ffbebe4b5a97464dd851910efc3002d96/ckpts/"
-    )
+    checkpoint_paths = build_trellis_production_default_checkpoint_paths()
 
     # === Stage 1: Sparse Structure ===
     print("=== Stage 1: Sparse Structure ===", flush=True)
     print("Loading flow model...", flush=True)
     ss_flow = SparseStructureFlowModel()
-    load_weights(ss_flow, HF_BASE + "ss_flow_img_dit_1_3B_64_bf16.safetensors", verbose=False)
+    load_weights(ss_flow, checkpoint_paths["sparse_structure_flow"], verbose=False)
 
     print("Loading decoder...", flush=True)
     ss_dec = SparseStructureDecoder()
-    load_weights(ss_dec, HF_LARGE + "ss_dec_conv3d_16l8_fp16.safetensors", verbose=False)
+    load_weights(ss_dec, checkpoint_paths["sparse_structure_decoder"], verbose=False)
 
     # Image conditioning
     if args.image:
@@ -100,7 +94,7 @@ def main():
     print("\n=== Stage 2: Shape Latent ===", flush=True)
     print("Loading SLatFlowModel...", flush=True)
     slat_flow = SLatFlowModel()
-    load_weights(slat_flow, HF_BASE + "slat_flow_img2shape_dit_1_3B_512_bf16.safetensors", verbose=False)
+    load_weights(slat_flow, checkpoint_paths["shape_flow_lr"], verbose=False)
 
     # Create noise at occupied coordinates
     N = len(coords)

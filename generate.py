@@ -2059,18 +2059,12 @@ def main():
     n_steps = args.steps
     t_total = time.perf_counter()
 
-    HF_4B = os.path.expanduser(
-        "~/.cache/huggingface/hub/models--microsoft--TRELLIS.2-4B/"
-        "snapshots/af44b45f2e35a493886929c6d786e563ec68364d/ckpts/"
-    )
-    HF_LARGE = os.path.expanduser(
-        "~/.cache/huggingface/hub/models--microsoft--TRELLIS-image-large/"
-        "snapshots/25e0d31ffbebe4b5a97464dd851910efc3002d96/ckpts/"
-    )
-
+    from trellmlx.production_model_loader import build_trellis_production_default_checkpoint_paths
     from trellmlx.weight_loader import load_weights
     from trellmlx.samplers import flow_euler_sample
     from trellmlx.cleanup import cleanup_model, cleanup
+
+    checkpoint_paths = build_trellis_production_default_checkpoint_paths()
 
     if args.shape_slat_sample:
         print("=== Shape SLat replay: Decode Shape ===", flush=True)
@@ -2109,7 +2103,7 @@ def main():
         from trellmlx.models.shape_slat_decoder import SLatDecoder
 
         shape_decoder = SLatDecoder(out_channels=7, pred_subdiv=True)
-        load_weights(shape_decoder, HF_4B + "shape_dec_next_dc_f16c32_fp16.safetensors", verbose=False)
+        load_weights(shape_decoder, checkpoint_paths["shape_decoder"], verbose=False)
 
         t0 = time.perf_counter()
         dec_out, dec_coords, shape_subs = shape_decoder(
@@ -2283,13 +2277,13 @@ def main():
     ss_flow = SparseStructureFlowModel(
         terminal_linear_backend=args.sparse_flow_terminal_linear_backend
     )
-    load_weights(ss_flow, HF_4B + "ss_flow_img_dit_1_3B_64_bf16.safetensors", verbose=False)
+    load_weights(ss_flow, checkpoint_paths["sparse_structure_flow"], verbose=False)
     if args.quantize:
         quantize_model(ss_flow, bits=args.quantize)
     if args.compile:
         ss_flow.compile()
     ss_dec = SparseStructureDecoder()
-    load_weights(ss_dec, HF_LARGE + "ss_dec_conv3d_16l8_fp16.safetensors", verbose=False)
+    load_weights(ss_dec, checkpoint_paths["sparse_structure_decoder"], verbose=False)
 
     sparse_timestep_modulation_lut = None
     sparse_timestep_modulation_lut_json = ""
@@ -3011,7 +3005,7 @@ def main():
                        guidance_interval=(0.6, 0.9), rescale_t=3.0)
 
     lr_slat_flow = SLatFlowModel.for_shape()
-    load_weights(lr_slat_flow, HF_4B + "slat_flow_img2shape_dit_1_3B_512_bf16.safetensors", verbose=False)
+    load_weights(lr_slat_flow, checkpoint_paths["shape_flow_lr"], verbose=False)
     if args.quantize:
         quantize_model(lr_slat_flow, bits=args.quantize)
     if args.compile:
@@ -3503,7 +3497,7 @@ def main():
         print("\n=== Stage 2b: Upsample → HR coordinates ===", flush=True)
 
         decoder = SLatDecoder(out_channels=7, pred_subdiv=True)
-        load_weights(decoder, HF_4B + "shape_dec_next_dc_f16c32_fp16.safetensors", verbose=False)
+        load_weights(decoder, checkpoint_paths["shape_decoder"], verbose=False)
 
         t0 = time.perf_counter()
         hr_coords_raw = decoder.upsample(lr_slat, mx.array(lr_coords_4d), upsample_times=4)
@@ -3534,7 +3528,7 @@ def main():
         print("\n=== Stage 2c: HR Shape Latent ===", flush=True)
 
         hr_slat_flow = SLatFlowModel.for_shape()
-        load_weights(hr_slat_flow, HF_4B + "slat_flow_img2shape_dit_1_3B_1024_bf16.safetensors", verbose=False)
+        load_weights(hr_slat_flow, checkpoint_paths["shape_flow_hr"], verbose=False)
         if args.quantize:
             quantize_model(hr_slat_flow, bits=args.quantize)
         if args.compile:
@@ -3591,7 +3585,7 @@ def main():
     print("\n=== Stage 3: Decode Shape ===", flush=True)
 
     shape_decoder = SLatDecoder(out_channels=7, pred_subdiv=True)
-    load_weights(shape_decoder, HF_4B + "shape_dec_next_dc_f16c32_fp16.safetensors", verbose=False)
+    load_weights(shape_decoder, checkpoint_paths["shape_decoder"], verbose=False)
 
     t0 = time.perf_counter()
     dec_out, dec_coords, shape_subs = shape_decoder(
@@ -3718,7 +3712,7 @@ def main():
 
     # Load texture flow model (same architecture, in_channels=64)
     tex_flow = SLatFlowModel.for_texture()
-    load_weights(tex_flow, HF_4B + "slat_flow_imgshape2tex_dit_1_3B_512_bf16.safetensors", verbose=False)
+    load_weights(tex_flow, checkpoint_paths["texture_flow"], verbose=False)
     if args.quantize:
         quantize_model(tex_flow, bits=args.quantize)
     if args.compile:
@@ -3753,7 +3747,7 @@ def main():
     print("\n=== Stage 5: Texture Decode ===", flush=True)
 
     tex_decoder = SLatDecoder(out_channels=6, pred_subdiv=False)
-    load_weights(tex_decoder, HF_4B + "tex_dec_next_dc_f16c32_fp16.safetensors", verbose=False)
+    load_weights(tex_decoder, checkpoint_paths["texture_decoder"], verbose=False)
 
     t0 = time.perf_counter()
     tex_out, tex_coords = tex_decoder(

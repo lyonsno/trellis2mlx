@@ -31,26 +31,19 @@ def main():
     # Load models
     from trellmlx.models.sparse_structure_flow import SparseStructureFlowModel
     from trellmlx.models.sparse_structure_decoder import SparseStructureDecoder
+    from trellmlx.production_model_loader import build_trellis_production_default_checkpoint_paths
     from trellmlx.weight_loader import load_weights
+
+    checkpoint_paths = build_trellis_production_default_checkpoint_paths()
 
     print("Loading SparseStructureFlowModel (1.29B params)...", flush=True)
     flow_model = SparseStructureFlowModel()
-    flow_ckpt = os.path.expanduser(
-        "~/.cache/huggingface/hub/models--microsoft--TRELLIS.2-4B/"
-        "snapshots/af44b45f2e35a493886929c6d786e563ec68364d/"
-        "ckpts/ss_flow_img_dit_1_3B_64_bf16.safetensors"
-    )
-    load_weights(flow_model, flow_ckpt, verbose=False)
+    load_weights(flow_model, checkpoint_paths["sparse_structure_flow"], verbose=False)
     print(f"  Loaded. Resolution: {flow_model.resolution}", flush=True)
 
     print("Loading SparseStructureDecoder (73.7M params)...", flush=True)
     decoder = SparseStructureDecoder()
-    dec_ckpt = os.path.expanduser(
-        "~/.cache/huggingface/hub/models--microsoft--TRELLIS-image-large/"
-        "snapshots/25e0d31ffbebe4b5a97464dd851910efc3002d96/"
-        "ckpts/ss_dec_conv3d_16l8_fp16.safetensors"
-    )
-    load_weights(decoder, dec_ckpt, verbose=False)
+    load_weights(decoder, checkpoint_paths["sparse_structure_decoder"], verbose=False)
     print("  Loaded.", flush=True)
 
     # Get image conditioning
