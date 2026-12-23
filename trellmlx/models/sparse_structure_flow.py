@@ -260,7 +260,11 @@ def _sparse_shared_modulation(
     )
 
 
-def _source_linear(x: np.ndarray, linear: nn.Linear) -> np.ndarray:
+def _source_linear(x: np.ndarray, linear: nn.Linear | nn.QuantizedLinear) -> np.ndarray:
+    if isinstance(linear, nn.QuantizedLinear):
+        # Let MLX apply the packed weights, scales and biases without expanding
+        # the entire projection into a dense array at every sampling step.
+        return _mx_to_float32_np(linear(mx.array(x)))
     weight = _mx_to_float32_np(linear.weight)
     bias = _mx_to_float32_np(linear.bias) if linear.bias is not None else None
     y = x @ weight.T
