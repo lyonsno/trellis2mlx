@@ -64,6 +64,8 @@ it lets you change simplification and texture-map resolution after a successful
 run without paying for inference again. Four-step runs are useful for checking
 the pipeline, but were too destructive to use as a visual quality baseline.
 
+See [After your first TRELLIS preview](docs/after-your-first-preview.md) for side-by-side examples of when to try another seed, keep more triangles, or rebake the texture. It also shows how to check whether a hole was present before cleanup.
+
 ## More detail, then cheaper iteration
 
 For a detailed 768 cascade with 4K texture maps:
