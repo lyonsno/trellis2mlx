@@ -40,6 +40,9 @@ def _apply(vertices, faces, operation, target=0):
     v, f = map(np.ascontiguousarray, (vertices, faces))
     if not np.isfinite(v).all() or f.min() < 0 or f.max() >= len(v):
         raise ValueError("invalid positions or triangle indices")
+    if operation in (0, 1) and (np.any(f[:, 0] == f[:, 1]) or np.any(f[:, 0] == f[:, 2])
+                                or np.any(f[:, 1] == f[:, 2])):
+        raise ValueError("triangle contains repeated vertex indices")
     # Packed XYZ / triangle indices, plus up to two incidences per edge.
     if max(3 * len(v), 6 * len(f)) >= np.iinfo(np.int32).max:
         raise ValueError("mesh connectivity exceeds signed 32-bit indices")
@@ -75,7 +78,7 @@ def simplify(vertices, faces, target_faces):
 
 
 def unwrap(vertices, faces):
-    """Pack preclustered charts and transfer vertex IDs across UV seams."""
+    """Pack charts. Seam IDs refer to input rows, with zero normals for unused rows."""
     import xatlas
 
     v, normals, mapping, triangles, voff, foff = _apply(vertices, faces, 2)

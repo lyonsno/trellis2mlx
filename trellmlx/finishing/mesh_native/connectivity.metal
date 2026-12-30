@@ -64,6 +64,7 @@ kernel void get_edge_face_adjacency_kernel(
     constant int& E [[buffer(6)]],
     device int* edge2face [[buffer(7)]],
     device packed_int3* face2edge [[buffer(8)]],
+    device atomic_int* invalid [[buffer(9)]],
     uint tid [[thread_position_in_grid]]
 ) {
     if (tid >= (uint)E) return;
@@ -71,11 +72,16 @@ kernel void get_edge_face_adjacency_kernel(
     int e0 = int(e >> 32);
     int e1 = int(e & 0xFFFFFFFF);
     int ptr = edge2face_offset[tid];
+    const int end = ptr + edge2face_cnt[tid];
 
     for (int f = vert2face_offset[e0]; f < vert2face_offset[e0+1]; f++) {
         int fid = vert2face[f];
         int3 fv = to_int3(faces[fid]);
         if (fv.x == e1 || fv.y == e1 || fv.z == e1) {
+            if (ptr >= end) {
+                atomic_store_explicit(invalid, 1, memory_order_relaxed);
+                return;
+            }
             edge2face[ptr++] = fid;
             if ((fv.x == e0 && fv.y == e1) || (fv.x == e1 && fv.y == e0))
                 face2edge[fid].x = (int)tid;
@@ -85,6 +91,7 @@ kernel void get_edge_face_adjacency_kernel(
                 face2edge[fid].z = (int)tid;
         }
     }
+    if (ptr != end) atomic_store_explicit(invalid, 1, memory_order_relaxed);
 }
 
 // Vertex-edge adjacency: count

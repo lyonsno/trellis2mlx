@@ -32,6 +32,8 @@ runpy.run_module('trellmlx.finishing', run_name='__main__')
     result = trimesh.load(output, force='mesh', process=False)
     assert 0 < len(result.faces) <= 500
     material = result.visual.material
+    assert material.alphaMode == "OPAQUE" and not material.doubleSided
+    assert material.baseColorTexture.size == material.metallicRoughnessTexture.size == (64, 64)
     np.testing.assert_allclose(np.median(material.baseColorTexture, axis=(0, 1)),
                                [51, 127, 178, 255], atol=2)
     np.testing.assert_allclose(np.median(material.metallicRoughnessTexture, axis=(0, 1)),
@@ -72,6 +74,15 @@ def test_generator_sidecars_resolve_grid_and_conflicts(tmp_path, monkeypatch):
                     tex_coords_spatial=np.zeros((1, 3), np.int32), mesh_grid_size=512)
     monkeypatch.setattr(pipeline, 'to_glb', lambda *data, **kw: kw['grid_size'])
     assert pipeline.finish_checkpoints(tmp_path) == 512
+    (tmp_path / 'texture.json').write_text('{"mesh_grid_size": 768}')
+    with pytest.raises(ValueError, match="conflicting"):
+        pipeline.finish_checkpoints(tmp_path)
+    (tmp_path / 'texture.json').write_text('{"mesh_grid_size": 512}')
+    legacy = tmp_path / 'legacy'
+    legacy.mkdir()
+    for name in ('mesh_raw.npz', 'texture.npz'):
+        (legacy / name).write_bytes((tmp_path / name).read_bytes())
+    assert pipeline.finish_checkpoints(legacy, grid_size=512) == 512
     with pytest.raises(ValueError, match="conflicting"):
         pipeline.finish_checkpoints(tmp_path, grid_size=768)
     np.savez(tmp_path / "texture.npz", mesh_grid_size=768)

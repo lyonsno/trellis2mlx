@@ -104,7 +104,6 @@ public:
     void get_boundary_loops();
 
     // Cleanup
-    void remove_unreferenced_vertices();
     void remove_degenerate_faces(float abs_thresh, float rel_thresh);
     void fill_holes(float max_hole_perimeter);
 

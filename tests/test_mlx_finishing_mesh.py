@@ -55,3 +55,32 @@ def test_out_of_range_never_reaches_metal():
     from trellmlx.finishing.mesh import prefill
     with pytest.raises(ValueError, match="indices"):
         prefill(v, f - 1)
+
+
+def test_simplify_rejects_self_edges_before_dispatch(monkeypatch):
+    import mlx.core as mx
+    from trellmlx.finishing import mesh
+
+    v, _ = _cube()
+    f = mx.array([[0, 1, 2], [0, 2, 2]], mx.int32)
+    monkeypatch.setattr(mesh, "_backend", lambda: pytest.fail("submitted a self-edge to Metal"))
+    with pytest.raises(ValueError, match="repeated"):
+        mesh.simplify(v, f, 1)
+
+
+def test_uv_preserves_source_ids_across_unused_vertices_and_degenerate_removal():
+    import mlx.core as mx
+    from trellmlx.finishing.mesh import unwrap
+
+    vertices, faces = _cube()
+    header = mx.array([[9., 9., 9.], [0., 1., 2.], [0., 2., 2.], [0., 3., 2.]])
+    v = mx.concatenate([header, vertices])
+    f = mx.concatenate([mx.array([[1, 2, 3]]), faces + len(header)])
+    ov, of, _, vm, normals = unwrap(v, f)
+    vm = np.asarray(vm)
+    np.testing.assert_array_equal(ov, np.asarray(v)[vm])
+    oriented = lambda rows: sorted(tuple(np.roll(r, -np.argmin(r))) for r in rows)
+    assert oriented(vm[np.asarray(of)]) == oriented(np.asarray(f)[1:])
+    assert normals.shape == v.shape
+    np.testing.assert_array_equal(np.asarray(normals)[:len(header)], 0.)
+    np.testing.assert_allclose(np.linalg.norm(np.asarray(normals)[vm], axis=1), 1., atol=1e-6)

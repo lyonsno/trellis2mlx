@@ -48,6 +48,10 @@ kernel void compute_vertex_normals_kernel(
     if (tid >= (uint)V) return;
     int start = vert2face_offset[tid];
     int end = vert2face_offset[tid + 1];
+    if (start == end) {
+        vertex_normals[tid] = packed_float3(0.0f);
+        return;
+    }
 
     Vec3f normal(0.0f, 0.0f, 0.0f);
     Vec3f first_face_normal;

@@ -209,6 +209,7 @@ void MtlMesh::get_edge_face_adjacency() {
     edge2face = alloc_zero(total * 4UL);
     face2edge = alloc_zero(F * 12UL);  // packed_int3 stride
 
+    auto invalid = alloc_zero(4);
     CTX.dispatch("get_edge_face_adjacency_kernel", [&](id<MTLComputeCommandEncoder> enc) {
         [enc setBuffer:faces offset:0 atIndex:0];
         [enc setBuffer:edges offset:0 atIndex:1];
@@ -219,7 +220,9 @@ void MtlMesh::get_edge_face_adjacency() {
         [enc setBytes:&E length:sizeof(int) atIndex:6];
         [enc setBuffer:edge2face offset:0 atIndex:7];
         [enc setBuffer:face2edge offset:0 atIndex:8];
+        [enc setBuffer:invalid offset:0 atIndex:9];
     }, E);
+    MESH_CHECK(PTR<int>(invalid)[0] == 0, "Inconsistent edge adjacency");
 }
 
 void MtlMesh::get_vertex_edge_adjacency() {
@@ -534,55 +537,6 @@ void MtlMesh::get_boundary_loops() {
 
 // ========== Cleanup ==========
 
-void MtlMesh::remove_unreferenced_vertices() {
-    int V = num_verts, F = num_fcs;
-
-    // Mark referenced vertices (CPU)
-    std::vector<uint8_t> ref(V, 0);
-    auto* fp = PTR<int>(faces);
-    for (int i = 0; i < F; i++) {
-        int a = fp[i*3+0], b = fp[i*3+1], c = fp[i*3+2];
-        MESH_CHECK(a >= 0 && a < V && b >= 0 && b < V && c >= 0 && c < V,
-                    "remove_unreferenced_vertices: face ", i,
-                    " has vertex index out of range (", a, ", ", b, ", ", c,
-                    ") for V=", V);
-        ref[a] = 1;
-        ref[b] = 1;
-        ref[c] = 1;
-    }
-
-    // Build remap
-    std::vector<int> remap(V, -1);
-    int new_V = 0;
-    for (int i = 0; i < V; i++) {
-        if (ref[i]) { remap[i] = new_V++; }
-    }
-
-    // Compact vertices
-    auto new_verts = alloc(new_V * 12UL);
-    auto* vsrc = PTR<float>(vertices);
-    auto* vdst = PTR<float>(new_verts);
-    for (int i = 0; i < V; i++) {
-        if (ref[i]) {
-            int j = remap[i];
-            vdst[j*3+0] = vsrc[i*3+0];
-            vdst[j*3+1] = vsrc[i*3+1];
-            vdst[j*3+2] = vsrc[i*3+2];
-        }
-    }
-
-    // Remap face indices
-    for (int i = 0; i < F; i++) {
-        fp[i*3+0] = remap[fp[i*3+0]];
-        fp[i*3+1] = remap[fp[i*3+1]];
-        fp[i*3+2] = remap[fp[i*3+2]];
-    }
-
-    vertices = new_verts;
-    num_verts = new_V;
-    clear_cache();
-}
-
 void MtlMesh::remove_degenerate_faces(float abs_thresh, float rel_thresh) {
     int F = num_fcs;
 
@@ -619,7 +573,8 @@ void MtlMesh::remove_degenerate_faces(float abs_thresh, float rel_thresh) {
     }
     faces = new_faces;
     num_fcs = new_F;
-    remove_unreferenced_vertices();
+    // Keep seam mappings and normal rows in the incoming vertex index space.
+    clear_cache();
 }
 
 void MtlMesh::fill_holes(float max_hole_perimeter) {
@@ -1012,98 +967,100 @@ void MtlMesh::compute_charts(float threshold, int refine_iters, int global_iters
       chart_normal_cones = cd.cones; chart_areas = cd.areas; }
 
     for (int global = 0; global < global_iters; global++) {
-        // === Chart collapse phase ===
-
-        // Build chart adjacency from face adjacency
-        auto chart_adj = alloc(M * 8UL);
-        auto chart_adj_length = alloc(M * 4UL);
-        CTX.dispatch("init_chart_adj_kernel", [&](id<MTLComputeCommandEncoder> enc) {
-            [enc setBuffer:vertices offset:0 atIndex:0];
-            [enc setBuffer:faces offset:0 atIndex:1];
-            [enc setBuffer:manifold_face_adj offset:0 atIndex:2];
-            [enc setBuffer:atlas_chart_ids offset:0 atIndex:3];
-            [enc setBytes:&M length:sizeof(int) atIndex:4];
-            [enc setBuffer:chart_adj offset:0 atIndex:5];
-            [enc setBuffer:chart_adj_length offset:0 atIndex:6];
-        }, M);
-
-        // Sort chart_adj + values for length aggregation
-        auto sort_vals = alloc(M * 4UL);
-        auto* svp = PTR<int>(sort_vals);
-        for (int i = 0; i < M; i++) svp[i] = i;
-        PRIMS.sort_pairs_uint64(chart_adj, sort_vals, M);
-
-        // Remove ULONG_MAX entries (same-chart edges sort to end)
-        auto* ca = PTR<uint64_t>(chart_adj);
-        int valid_E = M;
-        while (valid_E > 0 && ca[valid_E - 1] == UINT64_MAX) valid_E--;
-        if (valid_E == 0) break;
-
-        // RLE → unique chart edges (uint64 keys)
-        auto unique_adj = alloc(valid_E * 8UL);
-        auto adj_counts = alloc(valid_E * 4UL);
-        int chart_E = rle_uint64(chart_adj, unique_adj, adj_counts, valid_E);
-
-        // Aggregate lengths per unique chart edge (CPU)
-        auto agg_lengths = alloc_zero(chart_E * 4UL);
-        {
-            auto* al = PTR<float>(agg_lengths);
-            auto* cal = PTR<float>(chart_adj_length);
-            auto* sv = PTR<int>(sort_vals);
-            auto* ua = PTR<uint64_t>(unique_adj);
-            int eidx = 0;
-            for (int i = 0; i < valid_E; ) {
-                uint64_t key = ua[eidx];
-                float sum = 0;
-                while (i < valid_E && ca[i] == key) { sum += cal[sv[i]]; i++; }
-                al[eidx++] = sum;
+        // Release adjacency and sort scratch at each merge, even for a long convergence.
+        while (true) @autoreleasepool {
+            if (std::getenv("TRELLMLX_TRACE_CHART_MEMORY")) {
+                fprintf(stderr, "charts=%d metal_allocated_bytes=%llu\n", num_charts,
+                        (unsigned long long)dev_.currentAllocatedSize);
             }
-        }
+            // Build chart adjacency from face adjacency
+            auto chart_adj = alloc(M * 8UL);
+            auto chart_adj_length = alloc(M * 4UL);
+            CTX.dispatch("init_chart_adj_kernel", [&](id<MTLComputeCommandEncoder> enc) {
+                [enc setBuffer:vertices offset:0 atIndex:0];
+                [enc setBuffer:faces offset:0 atIndex:1];
+                [enc setBuffer:manifold_face_adj offset:0 atIndex:2];
+                [enc setBuffer:atlas_chart_ids offset:0 atIndex:3];
+                [enc setBytes:&M length:sizeof(int) atIndex:4];
+                [enc setBuffer:chart_adj offset:0 atIndex:5];
+                [enc setBuffer:chart_adj_length offset:0 atIndex:6];
+            }, M);
 
-        // Build chart-edge CSR adjacency
-        auto chart2edge_cnt = alloc_zero(num_charts * 4UL);
-        auto chart_perims = alloc_zero(num_charts * 4UL);
-        CTX.dispatch(chart_edge_count_kernel_name(dev_), [&](id<MTLComputeCommandEncoder> enc) {
-            [enc setBuffer:unique_adj offset:0 atIndex:0];
-            [enc setBuffer:agg_lengths offset:0 atIndex:1];
-            [enc setBytes:&chart_E length:sizeof(int) atIndex:2];
-            [enc setBuffer:chart2edge_cnt offset:0 atIndex:3];
-            [enc setBuffer:chart_perims offset:0 atIndex:4];
-        }, chart_E);
+            // Sort chart_adj + values for length aggregation
+            auto sort_vals = alloc(M * 4UL);
+            auto* svp = PTR<int>(sort_vals);
+            for (int i = 0; i < M; i++) svp[i] = i;
+            PRIMS.sort_pairs_uint64(chart_adj, sort_vals, M);
 
-        auto chart2edge_offset = alloc((num_charts + 1) * 4UL);
-        memcpy([chart2edge_offset contents], [chart2edge_cnt contents], num_charts * 4UL);
-        PTR<int>(chart2edge_offset)[num_charts] = 0;
-        PRIMS.exclusive_sum(chart2edge_offset, num_charts + 1);
-        int total_c2e = PTR<int>(chart2edge_offset)[num_charts];
-        if (total_c2e == 0) break;
+            // Remove ULONG_MAX entries (same-chart edges sort to end)
+            auto* ca = PTR<uint64_t>(chart_adj);
+            int valid_E = M;
+            while (valid_E > 0 && ca[valid_E - 1] == UINT64_MAX) valid_E--;
+            if (valid_E == 0) break;
 
-        auto chart2edge = alloc(total_c2e * 4UL);
-        memset([chart2edge_cnt contents], 0, num_charts * 4UL);
-        CTX.dispatch("get_chart_edge_adjacency_kernel", [&](id<MTLComputeCommandEncoder> enc) {
-            [enc setBuffer:unique_adj offset:0 atIndex:0];
-            [enc setBytes:&chart_E length:sizeof(int) atIndex:1];
-            [enc setBuffer:chart2edge offset:0 atIndex:2];
-            [enc setBuffer:chart2edge_offset offset:0 atIndex:3];
-            [enc setBuffer:chart2edge_cnt offset:0 atIndex:4];
-        }, chart_E);
+            // RLE → unique chart edges (uint64 keys)
+            auto unique_adj = alloc(valid_E * 8UL);
+            auto adj_counts = alloc(valid_E * 4UL);
+            int chart_E = rle_uint64(chart_adj, unique_adj, adj_counts, valid_E);
 
-        // Compute chart adjacency costs
-        auto chart_adj_costs = alloc(chart_E * 4UL);
-        CTX.dispatch("compute_chart_adjacency_cost_kernel", [&](id<MTLComputeCommandEncoder> enc) {
-            [enc setBuffer:unique_adj offset:0 atIndex:0];
-            [enc setBuffer:chart_normal_cones offset:0 atIndex:1];
-            [enc setBuffer:agg_lengths offset:0 atIndex:2];
-            [enc setBuffer:chart_perims offset:0 atIndex:3];
-            [enc setBuffer:chart_areas offset:0 atIndex:4];
-            [enc setBytes:&area_w length:sizeof(float) atIndex:5];
-            [enc setBytes:&perim_w length:sizeof(float) atIndex:6];
-            [enc setBytes:&chart_E length:sizeof(int) atIndex:7];
-            [enc setBuffer:chart_adj_costs offset:0 atIndex:8];
-        }, chart_E);
+            // Aggregate lengths per unique chart edge (CPU)
+            auto agg_lengths = alloc_zero(chart_E * 4UL);
+            {
+                auto* al = PTR<float>(agg_lengths);
+                auto* cal = PTR<float>(chart_adj_length);
+                auto* sv = PTR<int>(sort_vals);
+                auto* ua = PTR<uint64_t>(unique_adj);
+                int eidx = 0;
+                for (int i = 0; i < valid_E; ) {
+                    uint64_t key = ua[eidx];
+                    float sum = 0;
+                    while (i < valid_E && ca[i] == key) { sum += cal[sv[i]]; i++; }
+                    al[eidx++] = sum;
+                }
+            }
 
-        // Multi-pass collapse: iterate until no more merges occur
-        while (true) {
+            // Build chart-edge CSR adjacency
+            auto chart2edge_cnt = alloc_zero(num_charts * 4UL);
+            auto chart_perims = alloc_zero(num_charts * 4UL);
+            CTX.dispatch(chart_edge_count_kernel_name(dev_), [&](id<MTLComputeCommandEncoder> enc) {
+                [enc setBuffer:unique_adj offset:0 atIndex:0];
+                [enc setBuffer:agg_lengths offset:0 atIndex:1];
+                [enc setBytes:&chart_E length:sizeof(int) atIndex:2];
+                [enc setBuffer:chart2edge_cnt offset:0 atIndex:3];
+                [enc setBuffer:chart_perims offset:0 atIndex:4];
+            }, chart_E);
+
+            auto chart2edge_offset = alloc((num_charts + 1) * 4UL);
+            memcpy([chart2edge_offset contents], [chart2edge_cnt contents], num_charts * 4UL);
+            PTR<int>(chart2edge_offset)[num_charts] = 0;
+            PRIMS.exclusive_sum(chart2edge_offset, num_charts + 1);
+            int total_c2e = PTR<int>(chart2edge_offset)[num_charts];
+            if (total_c2e == 0) break;
+
+            auto chart2edge = alloc(total_c2e * 4UL);
+            memset([chart2edge_cnt contents], 0, num_charts * 4UL);
+            CTX.dispatch("get_chart_edge_adjacency_kernel", [&](id<MTLComputeCommandEncoder> enc) {
+                [enc setBuffer:unique_adj offset:0 atIndex:0];
+                [enc setBytes:&chart_E length:sizeof(int) atIndex:1];
+                [enc setBuffer:chart2edge offset:0 atIndex:2];
+                [enc setBuffer:chart2edge_offset offset:0 atIndex:3];
+                [enc setBuffer:chart2edge_cnt offset:0 atIndex:4];
+            }, chart_E);
+
+            // Compute chart adjacency costs
+            auto chart_adj_costs = alloc(chart_E * 4UL);
+            CTX.dispatch("compute_chart_adjacency_cost_kernel", [&](id<MTLComputeCommandEncoder> enc) {
+                [enc setBuffer:unique_adj offset:0 atIndex:0];
+                [enc setBuffer:chart_normal_cones offset:0 atIndex:1];
+                [enc setBuffer:agg_lengths offset:0 atIndex:2];
+                [enc setBuffer:chart_perims offset:0 atIndex:3];
+                [enc setBuffer:chart_areas offset:0 atIndex:4];
+                [enc setBytes:&area_w length:sizeof(float) atIndex:5];
+                [enc setBytes:&perim_w length:sizeof(float) atIndex:6];
+                [enc setBytes:&chart_E length:sizeof(int) atIndex:7];
+                [enc setBuffer:chart_adj_costs offset:0 atIndex:8];
+            }, chart_E);
+
             auto prop_costs = alloc(num_charts * 8UL);
             auto* pc = PTR<uint64_t>(prop_costs);
             for (int i = 0; i < num_charts; i++) pc[i] = UINT64_MAX;
@@ -1145,88 +1102,6 @@ void MtlMesh::compute_charts(float threshold, int refine_iters, int global_iters
             num_charts = compress_ids(atlas_chart_ids, F);
             { auto cd = rebuild_chart_data(face_normals, face_areas, atlas_chart_ids, F, num_charts, dev_);
               chart_normal_cones = cd.cones; chart_areas = cd.areas; }
-
-            // Rebuild adjacency for next collapse pass
-            chart_adj = alloc(M * 8UL);
-            chart_adj_length = alloc(M * 4UL);
-            CTX.dispatch("init_chart_adj_kernel", [&](id<MTLComputeCommandEncoder> enc) {
-                [enc setBuffer:vertices offset:0 atIndex:0];
-                [enc setBuffer:faces offset:0 atIndex:1];
-                [enc setBuffer:manifold_face_adj offset:0 atIndex:2];
-                [enc setBuffer:atlas_chart_ids offset:0 atIndex:3];
-                [enc setBytes:&M length:sizeof(int) atIndex:4];
-                [enc setBuffer:chart_adj offset:0 atIndex:5];
-                [enc setBuffer:chart_adj_length offset:0 atIndex:6];
-            }, M);
-
-            sort_vals = alloc(M * 4UL);
-            svp = PTR<int>(sort_vals);
-            for (int i = 0; i < M; i++) svp[i] = i;
-            PRIMS.sort_pairs_uint64(chart_adj, sort_vals, M);
-
-            ca = PTR<uint64_t>(chart_adj);
-            valid_E = M;
-            while (valid_E > 0 && ca[valid_E - 1] == UINT64_MAX) valid_E--;
-            if (valid_E == 0) break;
-
-            unique_adj = alloc(valid_E * 8UL);
-            adj_counts = alloc(valid_E * 4UL);
-            chart_E = rle_uint64(chart_adj, unique_adj, adj_counts, valid_E);
-
-            agg_lengths = alloc_zero(chart_E * 4UL);
-            {
-                auto* al = PTR<float>(agg_lengths);
-                auto* cal = PTR<float>(chart_adj_length);
-                auto* sv = PTR<int>(sort_vals);
-                auto* ua = PTR<uint64_t>(unique_adj);
-                int eidx = 0;
-                for (int i = 0; i < valid_E; ) {
-                    uint64_t key = ua[eidx];
-                    float sum = 0;
-                    while (i < valid_E && ca[i] == key) { sum += cal[sv[i]]; i++; }
-                    al[eidx++] = sum;
-                }
-            }
-
-            chart2edge_cnt = alloc_zero(num_charts * 4UL);
-            chart_perims = alloc_zero(num_charts * 4UL);
-            CTX.dispatch(chart_edge_count_kernel_name(dev_), [&](id<MTLComputeCommandEncoder> enc) {
-                [enc setBuffer:unique_adj offset:0 atIndex:0];
-                [enc setBuffer:agg_lengths offset:0 atIndex:1];
-                [enc setBytes:&chart_E length:sizeof(int) atIndex:2];
-                [enc setBuffer:chart2edge_cnt offset:0 atIndex:3];
-                [enc setBuffer:chart_perims offset:0 atIndex:4];
-            }, chart_E);
-
-            chart2edge_offset = alloc((num_charts + 1) * 4UL);
-            memcpy([chart2edge_offset contents], [chart2edge_cnt contents], num_charts * 4UL);
-            PTR<int>(chart2edge_offset)[num_charts] = 0;
-            PRIMS.exclusive_sum(chart2edge_offset, num_charts + 1);
-            total_c2e = PTR<int>(chart2edge_offset)[num_charts];
-            if (total_c2e == 0) break;
-
-            chart2edge = alloc(total_c2e * 4UL);
-            memset([chart2edge_cnt contents], 0, num_charts * 4UL);
-            CTX.dispatch("get_chart_edge_adjacency_kernel", [&](id<MTLComputeCommandEncoder> enc) {
-                [enc setBuffer:unique_adj offset:0 atIndex:0];
-                [enc setBytes:&chart_E length:sizeof(int) atIndex:1];
-                [enc setBuffer:chart2edge offset:0 atIndex:2];
-                [enc setBuffer:chart2edge_offset offset:0 atIndex:3];
-                [enc setBuffer:chart2edge_cnt offset:0 atIndex:4];
-            }, chart_E);
-
-            chart_adj_costs = alloc(chart_E * 4UL);
-            CTX.dispatch("compute_chart_adjacency_cost_kernel", [&](id<MTLComputeCommandEncoder> enc) {
-                [enc setBuffer:unique_adj offset:0 atIndex:0];
-                [enc setBuffer:chart_normal_cones offset:0 atIndex:1];
-                [enc setBuffer:agg_lengths offset:0 atIndex:2];
-                [enc setBuffer:chart_perims offset:0 atIndex:3];
-                [enc setBuffer:chart_areas offset:0 atIndex:4];
-                [enc setBytes:&area_w length:sizeof(float) atIndex:5];
-                [enc setBytes:&perim_w length:sizeof(float) atIndex:6];
-                [enc setBytes:&chart_E length:sizeof(int) atIndex:7];
-                [enc setBuffer:chart_adj_costs offset:0 atIndex:8];
-            }, chart_E);
         }
 
         // Final compress after collapse convergence
