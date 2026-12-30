@@ -75,7 +75,7 @@ python -m trellmlx.finishing checkpoints/preview-01 rebuilt.glb \
   --target-faces 100000 --texture-size 512 --project-back 0
 ```
 
-Compare the two GLBs at the same angle, keeping the triangle target and texture size fixed. Rebuilding can soften fine grooves or join surfaces that are close together. [Projection, requirements and limitations](docs/original-metal-remeshing.md).
+Match the camera, triangle target and texture size. The preview displays both sides of a triangle. The rebuild exports an opaque, single-sided surface. For a fair geometry comparison, enable backface culling on both models in your viewer. Rebuilding can soften fine grooves or join surfaces that are close together. [Projection, requirements and limitations](docs/original-metal-remeshing.md).
 
 ## More detail, then cheaper iteration
 
