@@ -68,7 +68,7 @@ See [After your first TRELLIS preview](docs/after-your-first-preview.md) for sid
 
 ### Rebuild a surface from a saved preview
 
-If the raw mesh has rounded features that turn angular after simplification, try rebuilding the surface before reducing it. This experimental MLX and Metal command reuses the saved shape and appearance from the preview above. It needs Apple's Command Line Tools on first use.
+If the raw mesh has rounded features that turn angular after simplification, try rebuilding the surface before reducing it. [Compare the warrior’s beard and helmet at the same face target](docs/after-your-first-preview.md#rebuild-at-the-same-target). This experimental MLX and Metal command reuses the saved shape and appearance from the preview above. It needs Apple's Command Line Tools on first use.
 
 ```bash
 python -m trellmlx.finishing checkpoints/preview-01 rebuilt.glb \

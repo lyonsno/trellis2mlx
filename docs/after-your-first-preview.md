@@ -5,7 +5,8 @@ Orbit the model once at the distance you plan to use it. Pick one detail that ha
 | What you see | First thing to try |
 | --- | --- |
 | The pose, proportions or opening are wrong | [Try another seed at 512](#choose-a-shape). |
-| The shape works, but curves break into facets | [Export more faces from the same checkpoints](#keep-more-of-the-surface). |
+| Curves look too angular and you can afford more triangles | [Export more faces from the same checkpoints](#keep-more-of-the-surface). |
+| The raw mesh has detail that disappears during cleanup, or you need to stay near a face budget | [Rebuild the surface at the same target](#rebuild-at-the-same-target). |
 | The edges are smooth, but the painted detail looks soft | [Increase the texture size alone](#sharpen-the-surface). |
 | You can see through an eye or a wall | [Find out where the gap appears](#check-a-hole). |
 
@@ -58,6 +59,28 @@ for faces in 200000 500000; do
 done
 ```
 
+## Rebuild at the same target
+
+Look at the curve of the horns and the two ties in the beard. The left export lost those shapes even though it kept nearly twice as many triangles. On the right, the experimental MLX and Metal finisher built a new surface around the original before reducing it. The two braids stay distinct, though the grooves in the fur are softer.
+
+![Warrior with a faceted moustache and broken horn silhouettes on the left, and rounded braids and continuous horns on the right. The top row shows geometry and the bottom row shows the textured exports.](../assets/examples/warrior-rebuild.png)
+
+Both exports used **one saved 512 prediction** (seed 80301, 12 steps, no cascade), a 200K target and 1024-pixel maps. The simplify-first export ended at 384,702 triangles and the rebuild at 195,023. Both views use backface culling. The target is approximate, so check the count in the exported file.
+
+To compare the two finishes on your own [quick start](../README.md#quick-start) prediction, use the same checkpoint directory for both commands. These commands leave the preview intact and reuse its shape and appearance. The rebuild needs Apple’s Command Line Tools on first use.
+
+```bash
+PYTHONPATH=. python generate.py \
+  --resume checkpoints/preview-01 --output simplified-200k.glb \
+  --target-faces 200000 --texture-size 1024 \
+  --simplify-first --no-hole-fill --repair-exterior-surface
+
+python -m trellmlx.finishing checkpoints/preview-01 rebuilt-200k.glb \
+  --target-faces 200000 --texture-size 1024 --project-back 0
+```
+
+Start at zero projection to keep the new shell smooth. Check narrow openings and neighboring parts for gaps that closed. If you need sharper grooves, try [projecting the shell toward the original](original-metal-remeshing.md#mlx-and-metal-experimental) with `--project-back 0.9` and a new output filename. Compare both models from the same angle, with backface culling enabled.
+
 ## Sharpen the surface
 
 If lettering, grain or brick lines blur while the outline stays crisp, repeat the export at a fixed face target and change only `--texture-size`. Try 1024 and 4096. In the [eight-step test](validation.md#preview-measurements), both the 512 and 4096 maps covered the same 107,216 triangles. The file grew from about 6 MB to 35 MB. A larger map can show finer color and roughness detail already present in the prediction. It cannot add a missing pipe.
@@ -80,5 +103,3 @@ with np.load('checkpoints/detail-01/mesh_raw.npz', allow_pickle=False) as m:
     mesh.export('raw.ply')
 PY
 ```
-
-The kiln comparison uses the local simplify-first path. The [experimental Metal remesher](original-metal-remeshing.md) rebuilds the surface, so treat that as a separate comparison.

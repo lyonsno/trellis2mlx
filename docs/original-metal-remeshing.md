@@ -9,7 +9,7 @@ python -m trellmlx.finishing checkpoints/preview-01 rebuilt.glb \
   --target-faces 200000 --texture-size 1024 --project-back 0
 ```
 
-This example requests 200K faces and 1K maps. For a comparison against another finish, match its target and map size. The output must be a new GLB path. For older checkpoint pairs that omit the grid, supply the original decode resolution with e.g. `--grid-size 512`. The texture size is the width and height of the baked maps. The target is a triangle budget. Parallel edge collapses can finish below it.
+This example requests 200K faces and 1K maps. [See the two finishes on the same warrior](after-your-first-preview.md#rebuild-at-the-same-target). For a comparison against another finish, match its target and map size. The output must be a new GLB path. For older checkpoint pairs that omit the grid, supply the original decode resolution with e.g. `--grid-size 512`. The texture size is the width and height of the baked maps. The target is a triangle budget. Parallel edge collapses can finish below it.
 
 At zero projection, the exporter fills small loops, builds a new shell around the surface and simplifies that shell. Higher `--project-back` values move vertices toward their nearest point on the filled original before simplification. Try `0.9` to recover small grooves and compare thin features and edges for roughness. Both settings sample color, metalness and roughness from the original. The rebuilt surface can bridge narrow gaps and soften corners. Inspect it from both sides, especially at open edges and junctions.
 
