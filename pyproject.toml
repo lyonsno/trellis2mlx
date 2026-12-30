@@ -18,6 +18,8 @@ dependencies = [
     "xatlas",
     "opencv-python",
     "rembg[cpu]==2.0.76",
+    # pymatting otherwise permits pre-3.12 Numba/llvmlite source releases.
+    "numba>=0.60; python_version >= '3.12'",
 ]
 
 [project.optional-dependencies]
@@ -29,6 +31,10 @@ include = ["trellmlx*"]
 
 [tool.setuptools.package-data]
 trellmlx = ["models/*.npy"]
+"trellmlx.finishing" = [
+    "bvh_native/*.cpp", "bvh_native/LICENSE.txt",
+    "mesh_native/*.mm", "mesh_native/*.h", "mesh_native/*.metal", "mesh_native/LICENSE",
+]
 
 [build-system]
 requires = ["setuptools>=64"]

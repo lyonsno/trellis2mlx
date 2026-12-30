@@ -1,4 +1,23 @@
-# Original remeshing branch on Metal (experimental)
+# Rebuild a saved surface on Apple Silicon
+
+## MLX and Metal (experimental)
+
+Start with a [saved preview](../README.md#quick-start). Use the directory containing `mesh_raw.npz` and `texture.npz` from the **same generation**. The command checks grid size agreement. A matching grid alone cannot establish that two files came from the same run.
+
+```bash
+python -m trellmlx.finishing checkpoints/preview-01 rebuilt.glb \
+  --target-faces 200000 --texture-size 1024 --project-back 0
+```
+
+The output must be a new GLB path. For older checkpoint pairs that omit the grid, supply the original decode resolution with e.g. `--grid-size 512`. The texture size is the width and height of the baked maps. The target is a triangle budget. Parallel edge collapses can finish below it.
+
+At zero projection, the exporter fills small loops, builds a new shell around the surface and simplifies that shell. Higher `--project-back` values move vertices toward their nearest point on the filled original before simplification. Try `0.9` to recover small grooves and compare thin features and edges for roughness. Both settings sample color, metalness and roughness from the original. The rebuilt surface can bridge narrow gaps and soften corners. Inspect it from both sides, especially at open edges and junctions.
+
+The regular Python install includes the native sources. Install Apple's Command Line Tools (`xcode-select --install`) if needed. On first use the exporter builds two small host libraries with `clang++` and caches them under `~/Library/Caches/trellis2mlx` or `$XDG_CACHE_HOME/trellis2mlx`. It compiles the shaders at runtime. This path uses MLX kernels for distance queries, contouring and texture transfer, native Metal for mesh operations, CPU code for hierarchy construction and compaction, xatlas for UVs, OpenCV for filling unused texels and trimesh for export. It needs neither PyTorch nor separately built CuMesh extensions. It checks a deep test hierarchy and the input surface before reconstruction. An error stops export. The default `generate.py` path is unchanged.
+
+The native mesh and contouring code adapts [mtlmesh](https://github.com/pedronaugusto/mtlmesh) and the hierarchy adapts [mtlbvh](https://github.com/pedronaugusto/mtlbvh). See the [mesh license](../trellmlx/finishing/mesh_native/LICENSE) and [BVH license](../trellmlx/finishing/bvh_native/LICENSE.txt).
+
+## Torch-facing Metal comparison runner (experimental)
 
 This separate saved-checkpoint command reproduces the **stage order** of
 TRELLIS.2's original remeshing exporter: prefill holes, retain the original

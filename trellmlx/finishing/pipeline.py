@@ -1,0 +1,111 @@
+"""Rebuild MLX geometry and sample the appearance on the filled original."""
+from __future__ import annotations
+
+import math
+from pathlib import Path
+
+import mlx.core as mx
+import numpy as np
+
+from ._common import deep_bvh_fixture, textured_mesh
+from .bake import bake
+from .bvh import BVH
+from .mesh import prefill, simplify, unwrap
+from .remesh import remesh_narrow_band_dc
+
+
+def _verify_surface(bvh, vertices, faces):
+    referenced = mx.zeros(len(vertices), mx.int32).at[faces].maximum(1)
+    points = vertices[mx.array(np.flatnonzero(np.asarray(referenced)), mx.int32)]
+    distances, _, _ = bvh.unsigned_distance(points)
+    if distances.shape != (len(points),) or not mx.all(mx.abs(distances) <= 1e-6).item():
+        raise RuntimeError("source-surface BVH self-distance failed")
+
+
+def verify_deep_bvh():
+    """The known 24-slot traversal misses vertices on this 498,002-face mesh."""
+    v, f, sample = deep_bvh_fixture(500)
+    distances, ids, _ = BVH(mx.array(v), mx.array(f)).unsigned_distance(mx.array(v[sample]))
+    if (distances.shape != (len(sample),) or ids.shape != distances.shape
+            or not mx.all((ids >= 0) & (ids < len(f)) & (mx.abs(distances) <= 1e-4)).item()):
+        raise RuntimeError("deep source-surface BVH preflight failed")
+    return mx.max(mx.abs(distances)).item()
+
+
+def to_glb(vertices, faces, attrs, coords, *, grid_size, target_faces=1_000_000,
+           texture_size=4096, band=1., project_back=0., capture=None, phase=None):
+    """Return a textured trimesh. Inputs use the decoded [-.5, .5] cube.
+
+    The reconstruction grid is shared with the appearance field. A zero
+    projection retains the rebuilt shell. Appearance always transfers from
+    the nearest point on the original surface, including at zero projection.
+    """
+    if not mx.metal.is_available():
+        raise RuntimeError("MLX remeshing requires Apple Metal")
+    if (not all(isinstance(x, (int, np.integer)) and x > 0
+                for x in (grid_size, target_faces, texture_size))
+            or not math.isfinite(band) or band <= 0 or not 0 <= project_back <= 1):
+        raise ValueError("invalid grid, face target, texture size, band or projection")
+    notify = phase or (lambda name: None)
+    def record(name, **arrays):
+        if capture:
+            capture(name, arrays)
+
+    vertices, faces, attrs, coords = map(np.asarray, (vertices, faces, attrs, coords))
+    if (faces.dtype.kind not in 'iu' or not faces.size or faces.max() >= len(vertices)
+            or faces.min() < 0 or faces.max() > np.iinfo(np.int32).max):
+        raise ValueError("invalid mesh indices")
+    if (coords.dtype.kind not in 'iu' or not len(coords) or coords.shape != (len(attrs), 3)
+            or coords.min() < 0 or coords.max() >= grid_size):
+        raise ValueError("invalid sparse appearance coordinates")
+    if attrs.shape != (len(coords), 6) or not np.isfinite(attrs).all():
+        raise ValueError("expected six finite appearance channels")
+    v, f = mx.array(vertices, mx.float32), mx.array(faces, mx.int32)
+    notify("deep_bvh_preflight")
+    verify_deep_bvh()
+    record("raw", vertices=v, faces=f)
+    notify("prefill")
+    original_v, original_f = prefill(v, f)
+    del v, f
+    record("filled_original", vertices=original_v, faces=original_f)
+    notify("bvh")
+    bvh = BVH(original_v, original_f)
+    notify("bvh_self_distance")
+    _verify_surface(bvh, original_v, original_f)
+    notify("remesh")
+    v, f = remesh_narrow_band_dc(
+        original_v, original_f, center=mx.zeros(3), scale=(grid_size + 3 * band) / grid_size,
+        resolution=grid_size, band=band, project_back=project_back, bvh=bvh)
+    mx.eval(v, f)
+    record("rebuilt", vertices=v, faces=f)
+    # The mesh backend allocates its own Metal buffers outside the MLX cache.
+    mx.clear_cache()
+    notify("simplify")
+    v, f = simplify(v, f, target_faces)
+    record("reduced", vertices=v, faces=f)
+    notify("uv")
+    out_v, out_f, uv, vm, normals = unwrap(v, f)
+    record("uv", vertices=out_v, faces=out_f, uvs=uv, vmaps=vm)
+    record("normals", normals=normals)
+    texels, mask = bake(out_v, out_f, uv, original_v, original_f, bvh,
+                        mx.array(attrs, mx.float32), mx.array(coords, mx.int32),
+                        grid_size=grid_size, texture_size=texture_size, phase=notify)
+    notify("material")
+    return textured_mesh(out_v, out_f, uv, normals[vm], np.asarray(texels), np.asarray(mask))
+
+
+def finish_checkpoints(checkpoints, *, grid_size=None, **settings):
+    """Read current checkpoints, or explicitly identify an older pair's grid."""
+    root = Path(checkpoints)
+    with np.load(root / 'mesh_raw.npz', allow_pickle=False) as mesh, \
+            np.load(root / 'texture.npz', allow_pickle=False) as texture:
+        for data in (mesh, texture):
+            if "mesh_grid_size" in data:
+                embedded = data["mesh_grid_size"].item()
+                if grid_size is not None and embedded != grid_size:
+                    raise ValueError("conflicting mesh_grid_size values")
+                grid_size = embedded
+        if grid_size is None:
+            raise ValueError("legacy checkpoints need an explicit --grid-size")
+        return to_glb(mesh["vertices"], mesh["faces"], texture["tex_np"],
+                      texture["tex_coords_spatial"], grid_size=grid_size, **settings)

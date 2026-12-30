@@ -66,6 +66,17 @@ the pipeline, but were too destructive to use as a visual quality baseline.
 
 See [After your first TRELLIS preview](docs/after-your-first-preview.md) for side-by-side examples of when to try another seed, keep more triangles, or rebake the texture. It also shows how to check whether a hole was present before cleanup.
 
+### Rebuild a surface from a saved preview
+
+If the raw mesh has rounded features that turn angular after simplification, try rebuilding the surface before reducing it. This experimental MLX and Metal command reuses the saved shape and appearance from the preview above. It needs Apple's Command Line Tools on first use.
+
+```bash
+python -m trellmlx.finishing checkpoints/preview-01 rebuilt.glb \
+  --target-faces 200000 --texture-size 1024 --project-back 0
+```
+
+Compare the two GLBs at the same angle. Rebuilding can soften fine grooves or join surfaces that are close together. [Projection, requirements and limitations](docs/original-metal-remeshing.md).
+
 ## More detail, then cheaper iteration
 
 For a detailed 768 cascade with 4K texture maps:

@@ -1,0 +1,62 @@
+"""Consumer check for original surface rebuilding without a Torch installation."""
+import sys
+import subprocess
+
+import numpy as np
+import pytest
+
+pytestmark = pytest.mark.skipif(sys.platform != 'darwin', reason='requires Apple Metal')
+
+
+def test_saved_cube_avoids_torch_and_exports_a_textured_mesh(tmp_path):
+    import trimesh
+    mesh = trimesh.creation.box(extents=[.5] * 3)
+    np.savez(tmp_path / "mesh_raw.npz", vertices=np.array(mesh.vertices, np.float32),
+             faces=np.array(mesh.faces, np.int32))
+    coords = np.indices((16, 16, 16), dtype=np.int32).reshape(3, -1).T
+    attrs = np.tile(np.array([.2, .5, .7, .3, .8, 1], np.float32), (len(coords), 1))
+    np.savez(tmp_path / "texture.npz", tex_coords_spatial=coords, tex_np=attrs, mesh_grid_size=16)
+    output = tmp_path / 'cube.glb'
+    run = subprocess.run([sys.executable, '-c', """
+import runpy, sys
+class BlockTorch:
+    def find_spec(self, name, *args):
+        if name.split('.')[0] in {'torch', 'cumesh', 'mtlbvh', 'mtldiffrast', 'flex_gemm'}:
+            raise RuntimeError('tried to load reference dependency ' + name)
+sys.meta_path.insert(0, BlockTorch())
+runpy.run_module('trellmlx.finishing', run_name='__main__')
+""", str(tmp_path), str(output), '--target-faces', '500', '--texture-size', '64'],
+                         capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr
+    result = trimesh.load(output, force='mesh', process=False)
+    assert 0 < len(result.faces) <= 500
+    material = result.visual.material
+    np.testing.assert_allclose(np.median(material.baseColorTexture, axis=(0, 1)),
+                               [51, 127, 178, 255], atol=2)
+    np.testing.assert_allclose(np.median(material.metallicRoughnessTexture, axis=(0, 1)),
+                               [0, 204, 76], atol=2)
+
+
+def test_preflight_stops_before_rebuilding_on_missed_surface(monkeypatch):
+    from trellmlx.finishing import pipeline
+
+    def miss():
+        raise RuntimeError("deep source-surface BVH preflight failed")
+
+    monkeypatch.setattr(pipeline, "verify_deep_bvh", miss)
+    monkeypatch.setattr(pipeline, "prefill", lambda *_: pytest.fail("started mesh work"))
+    with pytest.raises(RuntimeError, match="deep source-surface BVH"):
+        pipeline.to_glb(np.eye(3, dtype=np.float32), [[0, 1, 2]], np.ones((1, 6)),
+                        [[0, 0, 0]], grid_size=16)
+
+
+def test_checkpoint_grid_conflict_and_missing_grid(tmp_path):
+    from trellmlx.finishing.pipeline import finish_checkpoints
+    np.savez(tmp_path / "mesh_raw.npz")
+    np.savez(tmp_path / "texture.npz")
+    with pytest.raises(ValueError, match="--grid-size"):
+        finish_checkpoints(tmp_path)
+    np.savez(tmp_path / "mesh_raw.npz", mesh_grid_size=512)
+    np.savez(tmp_path / "texture.npz", mesh_grid_size=768)
+    with pytest.raises(ValueError, match="conflicting"):
+        finish_checkpoints(tmp_path)
