@@ -1,6 +1,7 @@
 """Rebuild MLX geometry and sample the appearance on the filled original."""
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 
@@ -99,12 +100,25 @@ def finish_checkpoints(checkpoints, *, grid_size=None, **settings):
     root = Path(checkpoints)
     with np.load(root / 'mesh_raw.npz', allow_pickle=False) as mesh, \
             np.load(root / 'texture.npz', allow_pickle=False) as texture:
-        for data in (mesh, texture):
+        # save_checkpoint writes Python scalars to sidecars, while NumPy
+        # scalars stay inside the NPZ. Check both before accepting a value.
+        grids = [] if grid_size is None else [grid_size]
+        for stage, data in (("mesh_raw", mesh), ("texture", texture)):
+            sidecar = root / f"{stage}.json"
+            if sidecar.exists():
+                meta = json.loads(sidecar.read_text(encoding="utf-8"))
+                if not isinstance(meta, dict):
+                    raise ValueError(f"invalid checkpoint metadata in {sidecar}")
+                if "mesh_grid_size" in meta:
+                    grids.append(meta["mesh_grid_size"])
             if "mesh_grid_size" in data:
-                embedded = data["mesh_grid_size"].item()
-                if grid_size is not None and embedded != grid_size:
-                    raise ValueError("conflicting mesh_grid_size values")
-                grid_size = embedded
+                grids.append(data["mesh_grid_size"].item())
+        for grid in grids:
+            if isinstance(grid, bool) or not isinstance(grid, (int, np.integer)) or grid <= 0:
+                raise ValueError("mesh_grid_size must be a positive integer")
+            if grid_size is not None and grid != grid_size:
+                raise ValueError("conflicting mesh_grid_size values")
+            grid_size = int(grid)
         if grid_size is None:
             raise ValueError("legacy checkpoints need an explicit --grid-size")
         return to_glb(mesh["vertices"], mesh["faces"], texture["tex_np"],

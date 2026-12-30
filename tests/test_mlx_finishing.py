@@ -10,18 +10,19 @@ pytestmark = pytest.mark.skipif(sys.platform != 'darwin', reason='requires Apple
 
 def test_saved_cube_avoids_torch_and_exports_a_textured_mesh(tmp_path):
     import trimesh
+    from trellmlx.checkpoint import save_checkpoint
     mesh = trimesh.creation.box(extents=[.5] * 3)
-    np.savez(tmp_path / "mesh_raw.npz", vertices=np.array(mesh.vertices, np.float32),
-             faces=np.array(mesh.faces, np.int32))
+    save_checkpoint(tmp_path, "mesh_raw", mesh_grid_size=16,
+                    vertices=np.array(mesh.vertices, np.float32), faces=np.array(mesh.faces, np.int32))
     coords = np.indices((16, 16, 16), dtype=np.int32).reshape(3, -1).T
     attrs = np.tile(np.array([.2, .5, .7, .3, .8, 1], np.float32), (len(coords), 1))
-    np.savez(tmp_path / "texture.npz", tex_coords_spatial=coords, tex_np=attrs, mesh_grid_size=16)
+    save_checkpoint(tmp_path, "texture", tex_coords_spatial=coords, tex_np=attrs, mesh_grid_size=16)
     output = tmp_path / 'cube.glb'
     run = subprocess.run([sys.executable, '-c', """
 import runpy, sys
 class BlockTorch:
     def find_spec(self, name, *args):
-        if name.split('.')[0] in {'torch', 'cumesh', 'mtlbvh', 'mtldiffrast', 'flex_gemm'}:
+        if name.split('.')[0] in {'torch', 'cumesh', 'mtlbvh', 'mtldiffrast', 'mtlgemm', 'mtlmesh', 'flex_gemm'}:
             raise RuntimeError('tried to load reference dependency ' + name)
 sys.meta_path.insert(0, BlockTorch())
 runpy.run_module('trellmlx.finishing', run_name='__main__')
@@ -60,3 +61,22 @@ def test_checkpoint_grid_conflict_and_missing_grid(tmp_path):
     np.savez(tmp_path / "texture.npz", mesh_grid_size=768)
     with pytest.raises(ValueError, match="conflicting"):
         finish_checkpoints(tmp_path)
+
+
+def test_generator_sidecars_resolve_grid_and_conflicts(tmp_path, monkeypatch):
+    from trellmlx.checkpoint import save_checkpoint
+    from trellmlx.finishing import pipeline
+    save_checkpoint(tmp_path, 'mesh_raw', vertices=np.eye(3), faces=np.array([[0, 1, 2]]),
+                    mesh_grid_size=512)
+    save_checkpoint(tmp_path, 'texture', tex_np=np.ones((1, 6)),
+                    tex_coords_spatial=np.zeros((1, 3), np.int32), mesh_grid_size=512)
+    monkeypatch.setattr(pipeline, 'to_glb', lambda *data, **kw: kw['grid_size'])
+    assert pipeline.finish_checkpoints(tmp_path) == 512
+    with pytest.raises(ValueError, match="conflicting"):
+        pipeline.finish_checkpoints(tmp_path, grid_size=768)
+    np.savez(tmp_path / "texture.npz", mesh_grid_size=768)
+    with pytest.raises(ValueError, match="conflicting"):
+        pipeline.finish_checkpoints(tmp_path)
+    (tmp_path / "mesh_raw.json").write_text('{"mesh_grid_size": true}')
+    with pytest.raises(ValueError, match="positive integer"):
+        pipeline.finish_checkpoints(tmp_path)

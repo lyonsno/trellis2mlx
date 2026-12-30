@@ -72,10 +72,10 @@ If the raw mesh has rounded features that turn angular after simplification, try
 
 ```bash
 python -m trellmlx.finishing checkpoints/preview-01 rebuilt.glb \
-  --target-faces 200000 --texture-size 1024 --project-back 0
+  --target-faces 100000 --texture-size 512 --project-back 0
 ```
 
-Compare the two GLBs at the same angle. Rebuilding can soften fine grooves or join surfaces that are close together. [Projection, requirements and limitations](docs/original-metal-remeshing.md).
+Compare the two GLBs at the same angle, keeping the triangle target and texture size fixed. Rebuilding can soften fine grooves or join surfaces that are close together. [Projection, requirements and limitations](docs/original-metal-remeshing.md).
 
 ## More detail, then cheaper iteration
 

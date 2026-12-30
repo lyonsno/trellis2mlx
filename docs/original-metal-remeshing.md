@@ -2,14 +2,14 @@
 
 ## MLX and Metal (experimental)
 
-Start with a [saved preview](../README.md#quick-start). Use the directory containing `mesh_raw.npz` and `texture.npz` from the **same generation**. The command checks grid size agreement. A matching grid alone cannot establish that two files came from the same run.
+Start with a [saved preview](../README.md#quick-start). Use the directory containing `mesh_raw.npz` and `texture.npz` from the **same generation**. Keep the accompanying JSON files. The command checks grid size agreement between those files, the arrays and any explicit setting. A matching grid alone cannot establish that two files came from the same run.
 
 ```bash
 python -m trellmlx.finishing checkpoints/preview-01 rebuilt.glb \
   --target-faces 200000 --texture-size 1024 --project-back 0
 ```
 
-The output must be a new GLB path. For older checkpoint pairs that omit the grid, supply the original decode resolution with e.g. `--grid-size 512`. The texture size is the width and height of the baked maps. The target is a triangle budget. Parallel edge collapses can finish below it.
+This example requests 200K faces and 1K maps. For a comparison against another finish, match its target and map size. The output must be a new GLB path. For older checkpoint pairs that omit the grid, supply the original decode resolution with e.g. `--grid-size 512`. The texture size is the width and height of the baked maps. The target is a triangle budget. Parallel edge collapses can finish below it.
 
 At zero projection, the exporter fills small loops, builds a new shell around the surface and simplifies that shell. Higher `--project-back` values move vertices toward their nearest point on the filled original before simplification. Try `0.9` to recover small grooves and compare thin features and edges for roughness. Both settings sample color, metalness and roughness from the original. The rebuilt surface can bridge narrow gaps and soften corners. Inspect it from both sides, especially at open edges and junctions.
 
