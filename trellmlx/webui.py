@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import collections
 import fcntl
+import functools
 import itertools
 import json
 import math
@@ -38,6 +39,8 @@ RUN_SCHEMA = "trellis2mlx.ui_run.v1"
 OUTPUT_NAME = "output.glb"
 CHECKPOINTS_NAME = "checkpoints"
 LOG_NAME = "log.txt"
+KINDS = ("generate", "refinish", "rebuild")
+RECORDED_STATES = ("queued", "running", "finished", "cancelled", "interrupted")
 
 
 @dataclass(frozen=True)
@@ -55,7 +58,6 @@ class GenerateSettings:
     keep_largest: bool = False
     remove_background: bool = True
     quantize: int = 0
-    max_tokens: int = 49152
 
 
 @dataclass(frozen=True)
@@ -132,13 +134,14 @@ def generate_command(settings: GenerateSettings, images: Sequence, *, output, ch
     _whole("Seed", settings.seed, 0)
     _whole("Steps", settings.steps, 1)
     _whole("Resolution", settings.resolution, 1)
-    _whole("Token budget", settings.max_tokens, 1)
     if settings.quantize not in (0, 4, 8):
         raise ValueError(f"Quantization must be 0, 4 or 8, not {settings.quantize!r}")
+    # --max-tokens is left at generate.py's default. Its 768 cascade keeps
+    # lowering the resolution until the object fits, with no floor, and its
+    # 1024 cascade ignores the budget, so a form field for it would mislead.
     command = [str(python), str(script), "--image", *images,
                "--output", str(output), "--save-checkpoints", str(checkpoints),
-               "--seed", str(settings.seed), "--steps", str(settings.steps),
-               "--max-tokens", str(settings.max_tokens)]
+               "--seed", str(settings.seed), "--steps", str(settings.steps)]
     command += ["--resolution", str(settings.resolution)] if settings.cascade else ["--no-cascade"]
     command += _finish_flags(settings)
     if not settings.remove_background:
@@ -216,13 +219,46 @@ def write_manifest(run_dir, manifest: Mapping) -> None:
 
 
 def read_manifest(run_dir) -> dict | None:
+    """The run's manifest, or None when the folder does not hold a usable one."""
     try:
         manifest = json.loads((Path(run_dir) / "run.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     if not isinstance(manifest, dict) or manifest.get("schema") != RUN_SCHEMA:
         return None
-    return manifest
+    return manifest if _well_formed(manifest, Path(run_dir).name) else None
+
+
+def _moment(value) -> bool:
+    if value is None:
+        return True
+    try:
+        datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def _well_formed(manifest: Mapping, folder: str) -> bool:
+    # Every field this module and the page read, in the type they read it as,
+    # so one damaged run.json is left out instead of stopping the page or the queue.
+    def whole(value):
+        return isinstance(value, int) and not isinstance(value, bool)
+
+    command, code, pid = manifest.get("command"), manifest.get("exit_code"), manifest.get("pid")
+    return (
+        manifest.get("id") == folder
+        and manifest.get("kind") in KINDS
+        and manifest.get("status") in RECORDED_STATES
+        and isinstance(command, list) and bool(command)
+        and all(isinstance(part, str) for part in command)
+        and whole(manifest.get("created_ns", 0))
+        and (manifest["kind"] == "generate" or isinstance(manifest.get("source"), str))
+        and _moment(manifest.get("started_at")) and _moment(manifest.get("finished_at"))
+        and (code is None or whole(code))
+        and (pid is None or (whole(pid) and pid > 0))
+        and isinstance(manifest.get("error", ""), str)
+    )
 
 
 def _create_run(run_dir: Path, kind: str, settings, command: list[str], **extra) -> dict:
@@ -312,20 +348,34 @@ def read_log(run_dir, tail_bytes: int | None = None) -> str:
 
 
 def glb_problem(path) -> str | None:
-    """Why ``path`` is not an intact GLB, or None when it is one."""
+    """Why ``path`` is not a GLB a viewer can open, or None when it is one."""
     path = Path(path)
     if not path.is_file():
         return "it wrote no GLB"
-    size = path.stat().st_size
+    stat = path.stat()
+    return _glb_problem(str(path), stat.st_size, stat.st_mtime_ns)
+
+
+@functools.lru_cache(maxsize=64)  # the page asks again every two seconds
+def _glb_problem(path: str, size: int, modified: int) -> str | None:
     if size == 0:
         return "the GLB is empty"
-    with path.open("rb") as glb:
-        header = glb.read(12)
-    if len(header) < 12 or header[:4] != b"glTF":
-        return "the output is not a GLB"
-    declared = struct.unpack("<I", header[8:12])[0]
-    if declared != size:
-        return f"the GLB is incomplete ({size:,} of {declared:,} bytes)"
+    with open(path, "rb") as glb:
+        header = glb.read(20)
+        if len(header) < 12 or header[:4] != b"glTF":
+            return "the output is not a GLB"
+        declared = struct.unpack("<I", header[8:12])[0]
+        if declared != size:
+            return f"the GLB is incomplete ({size:,} of {declared:,} bytes)"
+        # A GLB opens with its scene description as JSON; the mesh data follows.
+        if len(header) < 20 or header[16:20] != b"JSON":
+            return "the GLB has no scene description"
+        try:
+            scene = json.loads(glb.read(struct.unpack("<I", header[12:16])[0]))
+        except ValueError:
+            return "the GLB's scene description cannot be read"
+    if not isinstance(scene, dict) or not scene.get("meshes"):
+        return "the GLB holds no mesh"
     return None
 
 
@@ -343,24 +393,37 @@ def run_status(manifest: Mapping, run_dir, live: Collection[str]) -> tuple[str, 
 
     ``live`` holds the ids the current job queue owns. A run recorded as queued
     or running that no queue owns was cut off, and says so. A finished run
-    succeeded only if its process exited 0 and its own GLB is intact:
-    generate.py exits 0 after an empty mesh.
+    succeeded only if its process exited 0 and the GLB in its own folder can
+    be opened: generate.py exits 0 after an empty mesh.
     """
+    status, detail = _status(manifest, Path(run_dir) / OUTPUT_NAME, live)
+    if manifest.get("unsaved"):
+        detail += f" This could not be saved in the run folder: {manifest['unsaved']}"
+    return status, detail
+
+
+def _status(manifest: Mapping, glb: Path, live: Collection[str]) -> tuple[str, str]:
     recorded = manifest.get("status")
-    if recorded in ("queued", "running"):
-        if manifest.get("id") in live:
-            return recorded, "Waiting for the run ahead of it." if recorded == "queued" else "Running."
-        return "interrupted", "The app stopped before this run finished."
+    if recorded in ("queued", "running") and manifest.get("id") in live:
+        return recorded, "Waiting for the run ahead of it." if recorded == "queued" else "Running."
+    if recorded == "queued":
+        return "interrupted", "The app closed before this run started."
+    if recorded in ("running", "interrupted"):
+        detail = ("The app closed while this run was going." if recorded == "interrupted" else
+                  "The app closed while this run was going, so how it ended was not recorded.")
+        # A generator outlives an app that is killed, and may finish by itself.
+        if glb_problem(glb) is None:
+            detail += " It left a complete model."
+        return "interrupted", detail
     if recorded == "cancelled":
         return "cancelled", "Stopped before it finished."
-    if recorded == "interrupted":
-        return "interrupted", "The app stopped before this run finished."
     if recorded == "finished":
         code = manifest.get("exit_code")
+        if code is None:
+            return "failed", f"The run did not start: {manifest.get('error') or 'no reason was recorded.'}"
         if code != 0:
-            error = manifest.get("error")
-            return "failed", _exit_detail(code) + (f" {error}" if error else "")
-        problem = glb_problem(Path(run_dir) / manifest.get("output", OUTPUT_NAME))
+            return "failed", _exit_detail(code)
+        problem = glb_problem(glb)
         if problem:
             return "failed", f"The process exited normally but {problem}."
         return "succeeded", "Finished."
@@ -379,7 +442,30 @@ def stage_progress(manifest: Mapping, run_dir) -> list[tuple[str, bool]]:
 
 
 class RunsFolderBusy(RuntimeError):
-    """Another app already runs jobs from this runs folder."""
+    """An app or a generator it started still holds this runs folder."""
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _busy(runs_dir: Path) -> str:
+    going = [(run["id"], run["pid"]) for run in list_runs(runs_dir)
+             if run["status"] == "running" and run.get("pid") and _alive(run["pid"])]
+    if not going:
+        return (f"Another trellis2mlx app is already using {runs_dir}. "
+                "Use that one, or start this one with a different --runs-dir.")
+    run_id, pid = going[0]
+    return (f"{runs_dir} is in use: run {run_id} is still going as process {pid}. "
+            "If a trellis2mlx app is open on this folder, use that one. If none is, an "
+            f"earlier app closed without stopping the run: wait for it to end, or stop it "
+            f"with `kill {pid}`. A different --runs-dir also works.")
 
 
 class JobQueue:
@@ -387,8 +473,9 @@ class JobQueue:
 
     One process at a time is deliberate: three generations run in parallel
     deadlocked the Metal scheduler, and one alone can need most of a Mac's
-    memory. The queue holds a lock on its runs folder so a second app cannot
-    start jobs beside it.
+    memory. The queue holds a lock on its runs folder and every generator it
+    starts shares that lock, so the folder stays taken until both the app and
+    its generator are gone, even when the app is killed mid-run.
     """
 
     def __init__(self, runs_dir, *, cwd, env: Mapping[str, str] | None = None,
@@ -400,9 +487,7 @@ class JobQueue:
             fcntl.flock(self._lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             self._lock_file.close()
-            raise RunsFolderBusy(
-                f"Another trellis2mlx app is already using {self.runs_dir}. "
-                "Use that one, or start this one with a different --runs-dir.") from None
+            raise RunsFolderBusy(_busy(self.runs_dir)) from None
         self._cwd = str(cwd)
         self._env = {**os.environ, "PYTHONUNBUFFERED": "1", **(env or {})}
         self._kill_after = kill_after
@@ -411,6 +496,7 @@ class JobQueue:
         self._current: str | None = None
         self._process: subprocess.Popen | None = None
         self._cancelling: set[str] = set()
+        self._unsaved: dict[str, dict] = {}
         self._closed = False
         self._worker = threading.Thread(target=self._work, name="trellis2mlx-jobs", daemon=True)
         self._worker.start()
@@ -420,6 +506,12 @@ class JobQueue:
         with self._changed:
             current = () if self._current is None else (self._current,)
             return frozenset((*self._pending, *current))
+
+    def runs(self) -> list[dict]:
+        """Every run in the folder, newest first, with any state not yet saved to it."""
+        with self._changed:
+            unsaved = dict(self._unsaved)
+        return [{**run, **unsaved.get(run["id"], {})} for run in list_runs(self.runs_dir)]
 
     def submit(self, run_id: str) -> None:
         manifest = read_manifest(self.runs_dir / run_id)
@@ -457,7 +549,8 @@ class JobQueue:
                 self._stop(self._process)
             self._changed.notify_all()
         self._worker.join(self._kill_after + 5)
-        fcntl.flock(self._lock_file, fcntl.LOCK_UN)
+        # Closed, not unlocked: a generator that is somehow still alive shares
+        # this lock, and unlocking here would release the folder under it.
         self._lock_file.close()
 
     def _stop(self, process: subprocess.Popen) -> None:
@@ -468,11 +561,41 @@ class JobQueue:
         killer.start()
 
     def _record(self, run_id: str, **changes) -> None:
+        # A save that fails (a full disk, say) must not stop the worker: the
+        # change is kept in memory, shown by runs(), and saved with the next one.
+        run_dir = self.runs_dir / run_id
+        changes = {**self._unsaved.pop(run_id, {}), **changes}
+        changes.pop("unsaved", None)
+        try:
+            manifest = read_manifest(run_dir)
+            if manifest is not None:
+                write_manifest(run_dir, {**manifest, **changes})
+        except OSError as error:
+            self._unsaved[run_id] = {**changes, "unsaved": str(error)}
+
+    def _start(self, run_id: str):
+        """Launch a queued run. None when it did not start; the run records why."""
         run_dir = self.runs_dir / run_id
         manifest = read_manifest(run_dir)
-        if manifest is not None:
-            manifest.update(changes)
-            write_manifest(run_dir, manifest)
+        if manifest is None:  # removed or damaged while it waited
+            return None
+        log = None
+        try:
+            if manifest["kind"] != "generate":
+                # Checked when the run was made, and again now: the saved run
+                # may have been moved or emptied while this one waited.
+                _finishable(manifest["source"])
+            log = open(run_dir / LOG_NAME, "ab")
+            process = subprocess.Popen(
+                manifest["command"], cwd=self._cwd, env=self._env, stdout=log,
+                stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                pass_fds=(self._lock_file.fileno(),))  # the generator shares the folder lock
+        except (OSError, ValueError) as error:
+            if log is not None:
+                log.close()
+            self._record(run_id, status="finished", error=str(error), finished_at=_now())
+            return None
+        return process, log
 
     def _work(self) -> None:
         while True:
@@ -484,26 +607,16 @@ class JobQueue:
                 if self._closed:
                     return
                 run_id = self._pending.popleft()
-                run_dir = self.runs_dir / run_id
-                manifest = read_manifest(run_dir)
-                if manifest is None:
+                started = self._start(run_id)
+                if started is None:
                     continue
-                log = None
-                try:
-                    log = open(run_dir / LOG_NAME, "ab")
-                    process = subprocess.Popen(
-                        manifest["command"], cwd=self._cwd, env=self._env, stdout=log,
-                        stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
-                except OSError as error:
-                    if log is not None:
-                        log.close()
-                    self._record(run_id, status="finished", exit_code=127, error=str(error),
-                                 started_at=_now(), finished_at=_now())
-                    continue
+                process, log = started
                 self._current, self._process = run_id, process
                 self._record(run_id, status="running", started_at=_now(), pid=process.pid)
-            exit_code = process.wait()
-            log.close()
+            try:
+                exit_code = process.wait()
+            finally:
+                log.close()
             with self._changed:
                 if run_id in self._cancelling:
                     status = "cancelled"

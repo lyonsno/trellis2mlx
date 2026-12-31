@@ -48,6 +48,17 @@ hf download microsoft/TRELLIS-image-large
 hf download facebook/dinov3-vitl16-pretrain-lvd1689m
 ```
 
+### In your browser
+
+```bash
+uv pip install -e ".[ui]"
+python app.py
+```
+
+Open the address it prints, normally `http://127.0.0.1:7860`. Add an image or pick the example shoe, choose **Preview** or **Detailed**, and press **Generate**. If model weights are missing, the page names the download command for each. [More about the page](#web-interface).
+
+### From the command line
+
 Start with a single-object image and an eight-step preview:
 
 ```bash
@@ -79,16 +90,11 @@ Match the camera, triangle target and texture size. The preview displays both si
 
 ## Web interface
 
-The same pipeline can be driven from a page in your browser. After the install and downloads above:
+`python app.py` ([install and start](#in-your-browser)) drives the same commands this README describes. **Preview** is the eight-step command above and **Detailed** is the 768 recipe below; **Settings** holds the other controls. The page shows which stage a run has reached, its log, the finished model in a 3D viewer and a download button. The **Refinish** tab changes the face count or texture size of a finished run, or rebuilds its surface, without running the models again.
 
-```bash
-uv pip install -e ".[ui]"
-python app.py
-```
+Runs go one at a time, each as its own process: memory is returned when a run ends, and **Stop** ends one straight away. Every run keeps its image, exact command, log, checkpoints and GLB in `runs/<time>-<name>/`, so anything started in the page can be repeated or continued from a terminal. If the app is closed with Ctrl-C, the run in progress stops with it. If the app is killed outright, that run carries on by itself and keeps the runs folder; the app will not start there again until it ends.
 
-Open the address it prints, normally `http://127.0.0.1:7860`. Add an image, choose **Preview** (the eight-step command above) or **Detailed** (the 768 recipe below), and press **Generate**. The page shows which stage a run has reached, its log, the finished model in a 3D viewer and a download button. The **Refinish** tab changes the face count or texture size of a finished run, or rebuilds its surface, without running the models again. If model weights are missing, the page names the download command for each.
-
-Runs go one at a time, each as its own process: memory is returned when a run ends, and **Stop** ends one straight away. Every run keeps its image, exact command, log, checkpoints and GLB in `runs/<time>-<name>/`, so anything started in the page can be repeated or continued from a terminal. `python app.py --help` lists the options. The page is served to this Mac only. `--host 0.0.0.0` makes it reachable by anyone on your network, with no password.
+`python app.py --help` lists the options. The page is served to this Mac only and is never given a public share link. `--host 0.0.0.0` makes it reachable by anyone on your network, with no password: they can start runs, read everything in the runs folder and point **Refinish** at folders on this Mac.
 
 ## More detail, then cheaper iteration
 

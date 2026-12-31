@@ -66,11 +66,11 @@ def _size(count):
     return f"{count / 1e6:.1f} MB" if count >= 1e6 else f"{max(1, round(count / 1e3))} KB"
 
 
-def _duration(manifest):
-    started = manifest.get("started_at")
-    if not started:
+def _duration(manifest, running):
+    """How long the run took, or has taken so far. Empty when its end was never recorded."""
+    started, finished = manifest.get("started_at"), manifest.get("finished_at")
+    if not started or not (finished or running):
         return ""
-    finished = manifest.get("finished_at")
     end = datetime.fromisoformat(finished) if finished else datetime.now(timezone.utc)
     seconds = max(0, int((end - datetime.fromisoformat(started)).total_seconds()))
     minutes, seconds = divmod(seconds, 60)
@@ -102,9 +102,9 @@ def build_ui(queue, *, python, script, check_weights=True):
     runs_dir = queue.runs_dir
     weights_report = webui.weights_report if check_weights else list
 
-    def run_choices(live):
+    def run_choices(runs, live):
         return [(f"{run['id']} · {HEADINGS[webui.run_status(run, runs_dir / run['id'], live)[0]]}",
-                 run["id"]) for run in webui.list_runs(runs_dir)]
+                 run["id"]) for run in runs]
 
     def source_choices():
         return [(run["id"], str(runs_dir / run["id"] / webui.CHECKPOINTS_NAME))
@@ -114,10 +114,10 @@ def build_ui(queue, *, python, script, check_weights=True):
         """Redraw the result panel from the run folders. Runs on a timer."""
         seen = dict(seen or {})
         live = queue.live()
-        choices = run_choices(live)
-        ids = [run_id for _, run_id in choices]
-        if selected not in ids:
-            selected = ids[0] if ids else None
+        runs = {run["id"]: run for run in queue.runs()}
+        choices = run_choices(runs.values(), live)
+        if selected not in runs:
+            selected = next(iter(runs), None)
         run_update = gr.skip()
         if (choices, selected) != seen.get("runs"):
             seen["runs"] = (choices, selected)
@@ -139,11 +139,14 @@ def build_ui(queue, *, python, script, check_weights=True):
             stoppable = False
         else:
             run_dir = runs_dir / selected
-            manifest = webui.read_manifest(run_dir) or {}
+            manifest = runs[selected]
             status, detail = webui.run_status(manifest, run_dir, live)
-            glb = run_dir / manifest.get("output", webui.OUTPUT_NAME)
+            glb = run_dir / webui.OUTPUT_NAME
+            # A run cut off by the app closing may still have finished its model.
+            has_model = status == "succeeded" or (
+                status == "interrupted" and webui.glb_problem(glb) is None)
             heading = f"### {HEADINGS[status]}"
-            took = _duration(manifest)
+            took = _duration(manifest, status == "running")
             if took and status != "queued":
                 heading += f" · {took}"
             if status == "succeeded":
@@ -164,7 +167,7 @@ def build_ui(queue, *, python, script, check_weights=True):
             panel = (f"{heading}\n\n{detail}", steps,
                      webui.read_log(run_dir, LOG_TAIL_BYTES),
                      shlex.join(manifest.get("command", [])))
-            result = (str(glb), glb.stat().st_mtime_ns) if status == "succeeded" else (selected, status)
+            result = (str(glb), glb.stat().st_mtime_ns) if has_model else (selected, status)
             stoppable = status in ("queued", "running")
 
         # Sending the GLB again on every tick would make the viewer reload it.
@@ -181,12 +184,11 @@ def build_ui(queue, *, python, script, check_weights=True):
         settings = webui.PRESETS[name]
         return (_mode(settings), settings.steps, settings.target_faces, settings.texture_size,
                 settings.fill_holes, settings.repair_exterior, settings.simplify_first,
-                settings.keep_largest, settings.remove_background, settings.quantize,
-                settings.max_tokens)
+                settings.keep_largest, settings.remove_background, settings.quantize)
 
     def start_generation(image, more_views, seed, mode, steps, target_faces, texture_size,
                          fill_holes, repair_exterior, simplify_first, keep_largest,
-                         remove_background, quantize, max_tokens):
+                         remove_background, quantize):
         try:
             if not image:
                 raise ValueError("Add an image first.")
@@ -200,8 +202,7 @@ def build_ui(queue, *, python, script, check_weights=True):
                 texture_size=_whole("Texture size", texture_size), fill_holes=bool(fill_holes),
                 repair_exterior=bool(repair_exterior), simplify_first=bool(simplify_first),
                 keep_largest=bool(keep_largest), remove_background=bool(remove_background),
-                quantize=_whole("Quantization", quantize),
-                max_tokens=_whole("Token budget", max_tokens))
+                quantize=_whole("Quantization", quantize))
             preset = next((name for name, known in webui.PRESETS.items()
                            if webui.replace(known, seed=settings.seed) == settings), None)
             run = webui.create_generate_run(runs_dir, settings, [image, *(more_views or [])],
@@ -210,7 +211,7 @@ def build_ui(queue, *, python, script, check_weights=True):
         except ValueError as error:
             raise gr.Error(str(error), print_exception=False) from None
         gr.Info(f"Queued {run['id']}.", duration=4)
-        return gr.update(choices=run_choices(queue.live()), value=run["id"])
+        return gr.update(choices=run_choices(queue.runs(), queue.live()), value=run["id"])
 
     def start_finishing(source, method, target_faces, texture_size, fill_holes, repair_exterior,
                         simplify_first, keep_largest, project_back):
@@ -233,7 +234,7 @@ def build_ui(queue, *, python, script, check_weights=True):
         except ValueError as error:
             raise gr.Error(str(error), print_exception=False) from None
         gr.Info(f"Queued {run['id']}.", duration=4)
-        return gr.update(choices=run_choices(queue.live()), value=run["id"])
+        return gr.update(choices=run_choices(queue.runs(), queue.live()), value=run["id"])
 
     def stop(selected):
         if selected and queue.cancel(selected):
@@ -292,9 +293,6 @@ def build_ui(queue, *, python, script, check_weights=True):
                         quantize = gr.Radio([("Full", 0), ("8-bit", 8), ("4-bit", 4)],
                                             value=preview.quantize, label="Flow model weights",
                                             info="Experimental. Smaller weights in memory; not faster.")
-                        max_tokens = gr.Number(
-                            preview.max_tokens, label="Token budget", precision=0, minimum=1,
-                            info="A cascade drops to a lower resolution when the object exceeds this.")
                         more_views = gr.File(label="More views of the same object (optional)",
                                              file_count="multiple", file_types=["image"],
                                              type="filepath", height=120)
@@ -354,14 +352,14 @@ def build_ui(queue, *, python, script, check_weights=True):
         redraw(run.input)
         preset.input(apply_preset, preset,
                      [mode, steps, target_faces, texture_size, fill_holes, repair_exterior,
-                      simplify_first, keep_largest, remove_background, quantize, max_tokens],
+                      simplify_first, keep_largest, remove_background, quantize],
                      **quiet)
         new_seed.click(lambda: random.randrange(2**31), None, seed, **quiet)
         redraw(generate.click(
             start_generation,
             [image, more_views, seed, mode, steps, target_faces, texture_size, fill_holes,
-             repair_exterior, simplify_first, keep_largest, remove_background, quantize,
-             max_tokens], run, **quiet,
+             repair_exterior, simplify_first, keep_largest, remove_background, quantize],
+            run, **quiet,
         ).success)
         method.input(show_method, method,
                      [finish_simplify_first, finish_fill_holes, finish_repair,
@@ -375,12 +373,25 @@ def build_ui(queue, *, python, script, check_weights=True):
     return blocks
 
 
+def launch_options(*, host, port, open_browser, runs_dir):
+    """How the page is served: to the given address only, never through a share link."""
+    system_fonts = dict(font=["ui-sans-serif", "system-ui", "sans-serif"],
+                        font_mono=["ui-monospace", "Menlo", "monospace"])
+    # share=False is spelled out because Gradio otherwise turns sharing on from
+    # a GRADIO_SHARE variable, which another Gradio project may have left set.
+    return dict(server_name=host, server_port=port, inbrowser=open_browser, share=False,
+                allowed_paths=[str(runs_dir)], footer_links=[],
+                theme=gr.themes.Default(**system_fonts))
+
+
 def main():
     parser = argparse.ArgumentParser(description="A local web interface for trellis2mlx.")
     parser.add_argument("--runs-dir", type=Path, default=REPO / "runs",
                         help="folder that holds one subfolder per run (default: runs/ beside app.py)")
     parser.add_argument("--host", default="127.0.0.1",
-                        help="address to listen on (default: 127.0.0.1, this Mac only)")
+                        help="address to listen on (default: 127.0.0.1, this Mac only). The page "
+                             "has no password: anyone who can reach it can start runs, read the "
+                             "runs folder and point Refinish at folders on this Mac")
     parser.add_argument("--port", type=int,
                         help="port to listen on (default: the first free port from 7860)")
     parser.add_argument("--open", action="store_true", help="open the page in a browser")
@@ -398,11 +409,8 @@ def main():
     # Only the real generator needs the TRELLIS weights.
     blocks = build_ui(queue, python=sys.executable, script=script,
                       check_weights=script == (REPO / "generate.py").resolve())
-    system_fonts = dict(font=["ui-sans-serif", "system-ui", "sans-serif"],
-                        font_mono=["ui-monospace", "Menlo", "monospace"])
-    blocks.launch(server_name=args.host, server_port=args.port, inbrowser=args.open,
-                  allowed_paths=[str(queue.runs_dir)], footer_links=[],
-                  theme=gr.themes.Default(**system_fonts))
+    blocks.launch(**launch_options(host=args.host, port=args.port, open_browser=args.open,
+                                   runs_dir=queue.runs_dir))
 
 
 if __name__ == "__main__":

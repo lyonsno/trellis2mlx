@@ -8,7 +8,9 @@ generation process is alive at a time.
 import argparse
 import json
 import os
+import signal
 import struct
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -41,9 +43,41 @@ def _parse_with(main, argv, monkeypatch):
     return caught.value.args[0]
 
 
-def _glb(body=b" " * 64, declared=None):
+def _glb():
+    """A small model, exported by the library the generator exports with."""
+    import trimesh
+
+    return trimesh.creation.box().export(file_type="glb")
+
+
+def _framed(body=b" " * 64, declared=None):
+    """A GLB header around arbitrary bytes."""
     length = 12 + len(body) if declared is None else declared
     return struct.pack("<4sII", b"glTF", 2, length) + body
+
+
+def _scene(document):
+    """A GLB whose scene description is ``document``."""
+    return _framed(struct.pack("<I4s", len(document), b"JSON") + document)
+
+
+def _until(probe, timeout=30):
+    """The first truthy value ``probe`` returns."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        found = probe()
+        if found:
+            return found
+        time.sleep(0.02)
+    raise AssertionError("timed out waiting")
+
+
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
 
 
 def _image(tmp_path, name="input.png"):
@@ -132,7 +166,7 @@ def test_every_generation_control_reaches_the_real_parser(tmp_path, monkeypatch)
     settings = webui.GenerateSettings(
         seed=7, cascade=True, resolution=1024, steps=20, target_faces=250_000,
         texture_size=2048, fill_holes=True, repair_exterior=False, simplify_first=False,
-        keep_largest=True, remove_background=False, quantize=4, max_tokens=30_000)
+        keep_largest=True, remove_background=False, quantize=4)
     command = webui.generate_command(
         settings, [tmp_path / "front.png", tmp_path / "back.png"], output=tmp_path / "o.glb",
         checkpoints=tmp_path / "ck", python=sys.executable, script=GENERATE)
@@ -140,7 +174,10 @@ def test_every_generation_control_reaches_the_real_parser(tmp_path, monkeypatch)
 
     assert args.image == [str(tmp_path / "front.png"), str(tmp_path / "back.png")]
     assert (args.seed, args.no_cascade, args.resolution, args.steps) == (7, False, 1024, 20)
-    assert (args.target_faces, args.texture_size, args.max_tokens) == (250_000, 2048, 30_000)
+    assert (args.target_faces, args.texture_size) == (250_000, 2048)
+    # The token budget stays at the generator's own default: a small one sends
+    # its 768 cascade below any usable resolution, and its 1024 cascade ignores it.
+    assert "--max-tokens" not in command
     assert (args.no_hole_fill, args.repair_exterior_surface, args.simplify_first) == (False, False, False)
     assert (args.keep_largest, args.no_rembg, args.quantize) == (True, True, 4)
 
@@ -200,7 +237,7 @@ def test_finishing_refuses_a_folder_without_both_mesh_and_texture(tmp_path, buil
 
 @pytest.mark.parametrize("changes", [
     {"steps": 0}, {"target_faces": -1}, {"texture_size": 0}, {"quantize": 3},
-    {"resolution": 0}, {"max_tokens": 0}, {"seed": -1}, {"steps": 2.5},
+    {"resolution": 0}, {"seed": -1}, {"steps": 2.5},
 ])
 def test_generation_rejects_values_the_cli_cannot_use(tmp_path, changes):
     settings = webui.replace(webui.PRESETS["preview"], **changes)
@@ -262,6 +299,30 @@ def test_runs_list_newest_first_and_skips_folders_without_a_manifest(tmp_path):
     assert webui.list_runs(tmp_path / "absent") == []
 
 
+@pytest.mark.parametrize("damage", [
+    lambda run: {"schema": run["schema"]},
+    lambda run: {**run, "id": "some-other-folder"},
+    lambda run: {**run, "kind": "mystery"},
+    lambda run: {**run, "status": "exploded"},
+    lambda run: {**run, "command": "python generate.py"},
+    lambda run: {**run, "command": []},
+    lambda run: {**run, "command": ["python", 3]},
+    lambda run: {**run, "created_ns": "yesterday"},
+    lambda run: {**run, "started_at": "half past nine"},
+    lambda run: {**run, "exit_code": "zero"},
+    lambda run: {**run, "pid": -1},
+], ids=["schema-only", "id", "kind", "status", "command-text", "command-empty", "command-part",
+        "created", "started", "exit-code", "pid"])
+def test_a_damaged_run_folder_is_left_out_and_the_others_still_list(tmp_path, damage):
+    runs = tmp_path / "runs"
+    good = _fake_run(runs, tmp_path, seed=1)
+    bad = _fake_run(runs, tmp_path, seed=2)
+    (runs / bad["id"] / "run.json").write_text(json.dumps(damage(bad)))
+
+    assert webui.read_manifest(runs / bad["id"]) is None
+    assert [run["id"] for run in webui.list_runs(runs)] == [good["id"]]
+
+
 def test_refinish_sources_are_runs_with_saved_mesh_and_texture(tmp_path):
     runs = tmp_path / "runs"
     image = _image(tmp_path)
@@ -311,13 +372,49 @@ def test_exit_zero_with_an_intact_glb_succeeds(tmp_path):
     None,                              # generate.py exits 0 after "Empty mesh!"
     b"",                               # created but never written
     b"not a glb at all",               # wrong content
-    _glb(declared=4096),               # truncated: header promises more bytes
-    _glb()[:10],                       # shorter than a GLB header
+    _framed(declared=4096),            # truncated: header promises more bytes
+    _glb()[:-20],                      # a real model cut short
+    _framed()[:10],                    # shorter than a GLB header
+    _framed(),                         # the right length, and nothing a viewer can read
+    _framed(b""),                      # a header and nothing else
+    _scene(b"{not json"),              # the scene description does not parse
+    _scene(b'{"asset": {"version": "2.0"}}'),  # a scene with no mesh in it
 ])
 def test_exit_zero_without_an_intact_glb_fails(tmp_path, glb):
     status, detail = _finished(tmp_path, 0, glb)
     assert status == "failed"
     assert "GLB" in detail
+
+
+def test_a_run_is_judged_by_the_glb_in_its_own_folder(tmp_path):
+    elsewhere = tmp_path / "another-run.glb"
+    elsewhere.write_bytes(_glb())
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    manifest = {"id": "run", "kind": "generate", "status": "finished", "exit_code": 0,
+                "output": str(elsewhere)}
+
+    assert webui.run_status(manifest, run_dir, live=())[0] == "failed"
+
+
+def test_a_run_that_never_started_says_why(tmp_path):
+    manifest = {"id": "run", "kind": "refinish", "status": "finished",
+                "error": "the saved run is gone"}
+    status, detail = webui.run_status(manifest, tmp_path, live=())
+
+    assert status == "failed"
+    assert "did not start" in detail and "the saved run is gone" in detail
+
+
+def test_a_run_whose_ending_was_not_recorded_says_whether_it_left_a_model(tmp_path):
+    # A generator outlives an app that is killed, and may finish by itself.
+    manifest = {"id": "run", "kind": "generate", "status": "running"}
+    status, detail = webui.run_status(manifest, tmp_path, live=())
+    assert status == "interrupted" and "model" not in detail
+
+    (tmp_path / "output.glb").write_bytes(_glb())
+    status, detail = webui.run_status(manifest, tmp_path, live=())
+    assert status == "interrupted" and "complete model" in detail
 
 
 def test_a_leftover_glb_does_not_rescue_a_failed_process(tmp_path):
@@ -445,7 +542,159 @@ def test_a_command_that_cannot_start_fails_its_run_and_the_queue_carries_on(tmp_
     finally:
         queue.close()
 
-    assert status == "failed" and "no-such-python" in detail
+    assert status == "failed" and "did not start" in detail and "no-such-python" in detail
+    assert webui.read_manifest(runs / broken["id"]).get("exit_code") is None
+
+
+@pytest.mark.parametrize("kind", ["refinish", "rebuild"])
+def test_finishing_whose_saved_run_went_missing_while_queued_never_starts(tmp_path, kind):
+    # generate.py --resume without its checkpoints carries on into a full run,
+    # so the folder is checked again at the moment the run would start.
+    runs = tmp_path / "runs"
+    trace = tmp_path / "trace.txt"
+    source = tmp_path / "source"
+    _save_sphere(source)
+    queue = webui.JobQueue(runs, cwd=REPO, env={"FAKE_GENERATE_DELAY": "0.05",
+                                                "FAKE_GENERATE_TRACE": str(trace)})
+    try:
+        ahead = _fake_run(runs, tmp_path)
+        if kind == "refinish":
+            run = webui.create_refinish_run(runs, webui.FinishSettings(), source,
+                                            python=sys.executable, script=FAKE)
+        else:
+            run = webui.create_rebuild_run(runs, webui.RebuildSettings(), source,
+                                           python=sys.executable)
+        queue.submit(ahead["id"])
+        queue.submit(run["id"])
+        source.rename(tmp_path / "moved")
+        status, detail = _wait(runs, queue, run["id"], {"succeeded", "failed"})
+    finally:
+        queue.close()
+
+    assert status == "failed" and "did not start" in detail and "mesh_raw.npz" in detail
+    assert not (runs / run["id"] / "log.txt").exists()
+    assert trace.read_text().count("start") == 1
+
+
+def test_a_damaged_run_cannot_be_queued(tmp_path):
+    runs = tmp_path / "runs"
+    queue = webui.JobQueue(runs, cwd=REPO)
+    try:
+        run = _fake_run(runs, tmp_path)
+        del run["command"]
+        (runs / run["id"] / "run.json").write_text(json.dumps(run))
+        with pytest.raises(ValueError, match="not a queued run"):
+            queue.submit(run["id"])
+    finally:
+        queue.close()
+
+
+def test_a_run_damaged_while_queued_is_skipped_and_the_queue_carries_on(tmp_path):
+    runs = tmp_path / "runs"
+    queue = webui.JobQueue(runs, cwd=REPO, env={"FAKE_GENERATE_DELAY": "0.05"})
+    try:
+        ahead = _fake_run(runs, tmp_path, seed=1)
+        damaged = _fake_run(runs, tmp_path, seed=2)
+        after = _fake_run(runs, tmp_path, seed=3)
+        for run in (ahead, damaged, after):
+            queue.submit(run["id"])
+        del damaged["command"]
+        (runs / damaged["id"] / "run.json").write_text(json.dumps(damaged))
+
+        assert _wait(runs, queue, after["id"], {"succeeded", "failed"}, timeout=10)[0] == "succeeded"
+        assert queue.live() == frozenset()
+    finally:
+        queue.close()
+
+    assert not (runs / damaged["id"] / "log.txt").exists()
+
+
+@pytest.mark.parametrize("unsaved", [{"running"}, {"finished"}, {"running", "finished"}],
+                         ids=["at-start", "at-end", "both"])
+def test_a_run_whose_state_cannot_be_saved_is_still_seen_through(tmp_path, monkeypatch, unsaved):
+    # A full disk is likely in a job that writes checkpoints and 4K textures.
+    runs = tmp_path / "runs"
+    trace = tmp_path / "trace.txt"
+    queue = webui.JobQueue(runs, cwd=REPO, env={"FAKE_GENERATE_DELAY": "0.02",
+                                                "FAKE_GENERATE_TRACE": str(trace)})
+    try:
+        first = _fake_run(runs, tmp_path, seed=1)
+        second = _fake_run(runs, tmp_path, seed=2)
+        save = webui.write_manifest
+
+        def full_disk(run_dir, manifest):
+            if manifest["id"] == first["id"] and manifest["status"] in unsaved:
+                raise OSError(28, "No space left on device")
+            save(run_dir, manifest)
+
+        monkeypatch.setattr(webui, "write_manifest", full_disk)
+        queue.submit(first["id"])
+        queue.submit(second["id"])
+
+        assert _wait(runs, queue, second["id"], {"succeeded", "failed"}, timeout=10)[0] == "succeeded"
+        assert queue.live() == frozenset()
+        seen = {run["id"]: run for run in queue.runs()}[first["id"]]
+        status, detail = webui.run_status(seen, runs / first["id"], queue.live())
+    finally:
+        queue.close()
+
+    # Both generators ran to their end, one after the other.
+    assert [line.split()[0] for line in trace.read_text().splitlines()] == ["start", "end"] * 2
+    assert status == "succeeded"
+    assert ("No space left" in detail) == ("finished" in unsaved)
+
+
+OWNER = """
+import sys, time
+from trellmlx import webui
+queue = webui.JobQueue(sys.argv[1], cwd=sys.argv[2])
+queue.submit(sys.argv[3])
+time.sleep(600)
+"""
+
+
+def test_a_generator_that_outlives_a_killed_app_keeps_the_runs_folder(tmp_path):
+    # Killing the app does not stop its generator. Until that generator ends,
+    # nothing else may start one in the same folder.
+    runs = tmp_path / "runs"
+    trace = tmp_path / "trace.txt"
+    run = _fake_run(runs, tmp_path)
+    env = {**os.environ, "PYTHONPATH": str(REPO), "FAKE_GENERATE_DELAY": "0.3",
+           "FAKE_GENERATE_TRACE": str(trace)}
+    owner = subprocess.Popen([sys.executable, "-c", OWNER, str(runs), str(REPO), run["id"]],
+                             env=env)
+    generator = None
+    try:
+        _until(lambda: trace.exists() and "start" in trace.read_text())
+        _until(lambda: webui.read_manifest(runs / run["id"])["status"] == "running")
+        generator = int(trace.read_text().split()[1])
+        owner.kill()
+        owner.wait()
+        assert _alive(generator)
+
+        with pytest.raises(webui.RunsFolderBusy, match=run["id"]):
+            webui.JobQueue(runs, cwd=REPO)
+
+        _until(lambda: "end" in trace.read_text())
+
+        def replacement():
+            try:
+                return webui.JobQueue(runs, cwd=REPO)
+            except webui.RunsFolderBusy:
+                return None
+
+        queue = _until(replacement)
+        try:
+            status, detail = _status(runs, queue, run["id"])
+        finally:
+            queue.close()
+    finally:
+        owner.kill()
+        owner.wait()
+        if generator is not None and _alive(generator):
+            os.kill(generator, signal.SIGKILL)
+
+    assert status == "interrupted" and "complete model" in detail
 
 
 def test_cancelling_a_running_job_stops_its_process(tmp_path):
@@ -496,12 +745,13 @@ def test_cancelling_a_queued_job_means_it_never_starts(tmp_path):
 def test_closing_the_queue_stops_the_running_process(tmp_path):
     runs = tmp_path / "runs"
     queue = webui.JobQueue(runs, cwd=REPO, env={"FAKE_GENERATE_DELAY": "30"})
-    run = _fake_run(runs, tmp_path)
-    queue.submit(run["id"])
-    _wait(runs, queue, run["id"], {"running"})
-    pid = webui.read_manifest(runs / run["id"])["pid"]
-
-    queue.close()
+    try:
+        run = _fake_run(runs, tmp_path)
+        queue.submit(run["id"])
+        _wait(runs, queue, run["id"], {"running"})
+        pid = webui.read_manifest(runs / run["id"])["pid"]
+    finally:
+        queue.close()
 
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
@@ -597,6 +847,49 @@ def test_the_interface_builds_without_launching(tmp_path):
         assert blocks.title == "trellis2mlx"
     finally:
         queue.close()
+
+
+def test_the_page_redraws_from_run_folders_even_when_one_is_damaged(tmp_path):
+    pytest.importorskip("gradio")
+    import app
+
+    runs = tmp_path / "runs"
+    queue = webui.JobQueue(runs, cwd=REPO)
+    try:
+        blocks = app.build_ui(queue, python=sys.executable, script=FAKE, check_weights=False)
+        refresh = next(fn.fn for fn in blocks.fns.values() if fn.name == "refresh")
+        empty = refresh(None, {})
+
+        done = _fake_run(runs, tmp_path, seed=1)
+        queue.submit(done["id"])
+        _wait(runs, queue, done["id"], {"succeeded", "failed"})
+        damaged = _fake_run(runs, tmp_path, seed=2)
+        (runs / damaged["id"] / "run.json").write_text(json.dumps({"schema": webui.RUN_SCHEMA}))
+        drawn = refresh(done["id"], {})
+    finally:
+        queue.close()
+
+    # refresh returns: run list, status, stages, log, command, model, ...
+    assert "No runs yet" in empty[1] and empty[5] is None
+    assert [run_id for _, run_id in drawn[0]["choices"]] == [done["id"]]
+    assert "Done" in drawn[1]
+    assert "fake generator, seed 1" in drawn[3]
+    assert drawn[5] == str(runs / done["id"] / "output.glb")
+
+
+def test_the_page_is_never_given_a_public_share_link(tmp_path, monkeypatch):
+    pytest.importorskip("gradio")
+    import app
+
+    # Gradio turns sharing on from this variable when launch() is not told
+    # otherwise, and another Gradio project may have left it set.
+    monkeypatch.setenv("GRADIO_SHARE", "true")
+    options = app.launch_options(host="127.0.0.1", port=None, open_browser=False,
+                                 runs_dir=tmp_path)
+
+    assert options["share"] is False
+    assert options["server_name"] == "127.0.0.1"
+    assert options["allowed_paths"] == [str(tmp_path)]
 
 
 def test_run_manifests_are_json_a_person_can_read(tmp_path):
