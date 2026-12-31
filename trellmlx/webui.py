@@ -385,9 +385,10 @@ class RunsFolderBusy(RuntimeError):
 class JobQueue:
     """Runs queued run folders one at a time, each as its own process.
 
-    One process at a time is a correctness requirement, not a politeness:
-    parallel generations deadlock the Metal scheduler. The queue holds a lock
-    on its runs folder so a second app cannot start jobs beside it.
+    One process at a time is deliberate: three generations run in parallel
+    deadlocked the Metal scheduler, and one alone can need most of a Mac's
+    memory. The queue holds a lock on its runs folder so a second app cannot
+    start jobs beside it.
     """
 
     def __init__(self, runs_dir, *, cwd, env: Mapping[str, str] | None = None,
