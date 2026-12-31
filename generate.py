@@ -1603,6 +1603,9 @@ def main():
                         "after a durable checkpoint boundary. Requires --save-checkpoints.")
     parser.add_argument("--resume", metavar="DIR",
                         help="Resume from checkpoints in DIR (skips completed inference stages)")
+    parser.add_argument("--resume-only", action="store_true",
+                        help="With --resume: exit with an error, instead of running the full "
+                        "pipeline, when DIR lacks the mesh_raw and texture checkpoints.")
     parser.add_argument("--edit-target", metavar="IMAGE",
                         help="VS3D editing: target reference image showing desired appearance. "
                              "Requires --image (source). Stage 1 uses VS3D RASI+PMG guidance "
@@ -1625,6 +1628,8 @@ def main():
         parser.error("--no-hole-fill changes --reference-cleanup; use the local cleanup route")
     os.environ["TRELLIS2MLX_QK_NORM_BACKEND"] = args.qk_norm_backend
 
+    if args.resume_only and not args.resume:
+        parser.error("--resume-only requires --resume")
     if args.checkpoint_stop_file and not args.save_checkpoints:
         parser.error("--save-checkpoints is required when --checkpoint-stop-file is set")
     if args.stop_after_stage and not args.save_checkpoints:
@@ -1906,6 +1911,11 @@ def main():
         from trellmlx.checkpoint import has_checkpoint, list_checkpoints
         available = list_checkpoints(args.resume)
         print(f"Resuming from {args.resume} (stages: {', '.join(available)})", flush=True)
+
+        if args.resume_only and not (has_checkpoint(args.resume, "texture")
+                                     and has_checkpoint(args.resume, "mesh_raw")):
+            raise SystemExit(f"--resume-only: {args.resume} lacks the mesh_raw and texture "
+                             "checkpoints, so there is nothing to resume.")
 
         if has_checkpoint(args.resume, "texture") and has_checkpoint(args.resume, "mesh_raw"):
             mesh_data, tex_data, resume_source_identity = (

@@ -158,8 +158,9 @@ def can_refinish(checkpoints) -> bool:
 
 
 def _finishable(source) -> Path:
-    # Without both files generate.py --resume carries on into a full run with
-    # random conditioning, so refuse here instead of launching that.
+    # Without both files a plain generate.py --resume carries on into a full
+    # run with random conditioning. Refused here, and again by the generator
+    # itself: the refinish command passes --resume-only.
     if not can_refinish(source):
         raise ValueError(f"{source} needs both mesh_raw.npz and texture.npz to finish from; "
                          "pick a run that completed generation.")
@@ -172,8 +173,9 @@ def refinish_command(settings: FinishSettings, source, *, output, checkpoints,
     source = _finishable(source)
     if Path(checkpoints).resolve() == source.resolve():
         raise ValueError("A refinished run keeps its own checkpoints, apart from its source.")
-    return [str(python), str(script), "--resume", str(source), "--output", str(output),
-            "--save-checkpoints", str(checkpoints), *_finish_flags(settings)]
+    return [str(python), str(script), "--resume", str(source), "--resume-only",
+            "--output", str(output), "--save-checkpoints", str(checkpoints),
+            *_finish_flags(settings)]
 
 
 def rebuild_command(settings: RebuildSettings, source, *, output, python) -> list[str]:
@@ -230,21 +232,22 @@ def read_manifest(run_dir) -> dict | None:
 
 
 def _moment(value) -> bool:
+    """True for nothing recorded, or a time with its UTC offset, as _now() writes it."""
     if value is None:
         return True
     try:
-        datetime.fromisoformat(value)
+        return datetime.fromisoformat(value).utcoffset() is not None
     except (TypeError, ValueError):
         return False
-    return True
+
+
+def _whole_number(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
 
 
 def _well_formed(manifest: Mapping, folder: str) -> bool:
     # Every field this module and the page read, in the type they read it as,
     # so one damaged run.json is left out instead of stopping the page or the queue.
-    def whole(value):
-        return isinstance(value, int) and not isinstance(value, bool)
-
     command, code, pid = manifest.get("command"), manifest.get("exit_code"), manifest.get("pid")
     return (
         manifest.get("id") == folder
@@ -252,13 +255,23 @@ def _well_formed(manifest: Mapping, folder: str) -> bool:
         and manifest.get("status") in RECORDED_STATES
         and isinstance(command, list) and bool(command)
         and all(isinstance(part, str) for part in command)
-        and whole(manifest.get("created_ns", 0))
+        and _whole_number(manifest.get("created_ns", 0))
         and (manifest["kind"] == "generate" or isinstance(manifest.get("source"), str))
         and _moment(manifest.get("started_at")) and _moment(manifest.get("finished_at"))
-        and (code is None or whole(code))
-        and (pid is None or (whole(pid) and pid > 0))
+        and (code is None or _whole_number(code))
+        and (pid is None or (_whole_number(pid) and pid > 0))
         and isinstance(manifest.get("error", ""), str)
     )
+
+
+def _reads(manifest: Mapping) -> str | None:
+    """The checkpoint folder a finishing run's command will read."""
+    command = manifest["command"]
+    before = "--resume" if manifest["kind"] == "refinish" else "trellmlx.finishing"
+    try:
+        return command[command.index(before) + 1]
+    except (ValueError, IndexError):
+        return None
 
 
 def _create_run(run_dir: Path, kind: str, settings, command: list[str], **extra) -> dict:
@@ -364,7 +377,9 @@ def _glb_problem(path: str, size: int, modified: int) -> str | None:
         header = glb.read(20)
         if len(header) < 12 or header[:4] != b"glTF":
             return "the output is not a GLB"
-        declared = struct.unpack("<I", header[8:12])[0]
+        version, declared = struct.unpack("<II", header[4:12])
+        if version != 2:
+            return f"the GLB is container version {version}, which viewers do not read"
         if declared != size:
             return f"the GLB is incomplete ({size:,} of {declared:,} bytes)"
         # A GLB opens with its scene description as JSON; the mesh data follows.
@@ -374,8 +389,32 @@ def _glb_problem(path: str, size: int, modified: int) -> str | None:
             scene = json.loads(glb.read(struct.unpack("<I", header[12:16])[0]))
         except ValueError:
             return "the GLB's scene description cannot be read"
-    if not isinstance(scene, dict) or not scene.get("meshes"):
+    if not isinstance(scene, dict):
+        return "the GLB's scene description cannot be read"
+    return _mesh_problem(scene)
+
+
+def _mesh_problem(scene: Mapping) -> str | None:
+    # The least a viewer needs from the scene description: every mesh has a
+    # part, and every part names vertex positions that hold a vertex. The
+    # vertex data itself, after the description, is not read.
+    meshes, accessors = scene.get("meshes"), scene.get("accessors")
+    if not isinstance(meshes, list) or not meshes:
         return "the GLB holds no mesh"
+    for mesh in meshes:
+        parts = mesh.get("primitives") if isinstance(mesh, dict) else None
+        if not isinstance(parts, list) or not parts:
+            return "a mesh in the GLB has no geometry"
+        for part in parts:
+            attributes = part.get("attributes") if isinstance(part, dict) else None
+            position = attributes.get("POSITION") if isinstance(attributes, dict) else None
+            if (not _whole_number(position) or not isinstance(accessors, list)
+                    or not 0 <= position < len(accessors)):
+                return "a mesh in the GLB has no vertex positions"
+            vertices = accessors[position]
+            count = vertices.get("count") if isinstance(vertices, dict) else None
+            if not _whole_number(count) or count < 1:
+                return "a mesh in the GLB has no vertices"
     return None
 
 
@@ -396,21 +435,20 @@ def run_status(manifest: Mapping, run_dir, live: Collection[str]) -> tuple[str, 
     succeeded only if its process exited 0 and the GLB in its own folder can
     be opened: generate.py exits 0 after an empty mesh.
     """
-    status, detail = _status(manifest, Path(run_dir) / OUTPUT_NAME, live)
-    if manifest.get("unsaved"):
-        detail += f" This could not be saved in the run folder: {manifest['unsaved']}"
-    return status, detail
-
-
-def _status(manifest: Mapping, glb: Path, live: Collection[str]) -> tuple[str, str]:
+    run_dir = Path(run_dir)
+    glb = run_dir / OUTPUT_NAME
     recorded = manifest.get("status")
     if recorded in ("queued", "running") and manifest.get("id") in live:
         return recorded, "Waiting for the run ahead of it." if recorded == "queued" else "Running."
-    if recorded == "queued":
+    # A run gets its log when it is launched, so a log under a run still
+    # recorded as queued means it started and nothing could be saved after.
+    if recorded == "queued" and not (run_dir / LOG_NAME).exists():
         return "interrupted", "The app closed before this run started."
-    if recorded in ("running", "interrupted"):
-        detail = ("The app closed while this run was going." if recorded == "interrupted" else
-                  "The app closed while this run was going, so how it ended was not recorded.")
+    if recorded in ("queued", "running", "interrupted"):
+        detail = {"interrupted": "The app closed while this run was going.",
+                  "running": "The app closed while this run was going, "
+                             "so how it ended was not recorded.",
+                  "queued": "This run started, but how it ended was not recorded."}[recorded]
         # A generator outlives an app that is killed, and may finish by itself.
         if glb_problem(glb) is None:
             detail += " It left a complete model."
@@ -430,6 +468,15 @@ def _status(manifest: Mapping, glb: Path, live: Collection[str]) -> tuple[str, s
     return "failed", f"Unrecognized run state {recorded!r}."
 
 
+def unsaved_warning(manifest: Mapping) -> str:
+    """What to say when a run's latest state is not in its folder; empty when it is."""
+    problem = manifest.get("unsaved")
+    if not problem:
+        return ""
+    return (f"This run's state could not be saved in its folder ({problem}). Until it is, "
+            "the run will read as cut off if the app restarts.")
+
+
 def stage_progress(manifest: Mapping, run_dir) -> list[tuple[str, bool]]:
     """Stage labels and whether each has written its checkpoint."""
     stages = {"generate": GENERATE_STAGES, "refinish": REFINISH_STAGES}.get(manifest.get("kind"), ())
@@ -445,27 +492,12 @@ class RunsFolderBusy(RuntimeError):
     """An app or a generator it started still holds this runs folder."""
 
 
-def _alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
-
-
 def _busy(runs_dir: Path) -> str:
-    going = [(run["id"], run["pid"]) for run in list_runs(runs_dir)
-             if run["status"] == "running" and run.get("pid") and _alive(run["pid"])]
-    if not going:
-        return (f"Another trellis2mlx app is already using {runs_dir}. "
-                "Use that one, or start this one with a different --runs-dir.")
-    run_id, pid = going[0]
-    return (f"{runs_dir} is in use: run {run_id} is still going as process {pid}. "
-            "If a trellis2mlx app is open on this folder, use that one. If none is, an "
-            f"earlier app closed without stopping the run: wait for it to end, or stop it "
-            f"with `kill {pid}`. A different --runs-dir also works.")
+    # The lock says the folder is held, not by which process. A process id
+    # left in an old run.json may since belong to anything, so none is named.
+    return (f"{runs_dir} is in use. If a trellis2mlx app is open on this folder, use that one. "
+            "If none is, an earlier app closed without stopping its run and that run is still "
+            "going: start again once it ends. A different --runs-dir also works.")
 
 
 class JobQueue:
@@ -510,6 +542,7 @@ class JobQueue:
     def runs(self) -> list[dict]:
         """Every run in the folder, newest first, with any state not yet saved to it."""
         with self._changed:
+            self._save()  # the page asks every two seconds, so this is the retry
             unsaved = dict(self._unsaved)
         return [{**run, **unsaved.get(run["id"], {})} for run in list_runs(self.runs_dir)]
 
@@ -561,17 +594,23 @@ class JobQueue:
         killer.start()
 
     def _record(self, run_id: str, **changes) -> None:
+        self._unsaved[run_id] = {**self._unsaved.get(run_id, {}), **changes}
+        self._save()
+
+    def _save(self) -> None:
         # A save that fails (a full disk, say) must not stop the worker: the
-        # change is kept in memory, shown by runs(), and saved with the next one.
-        run_dir = self.runs_dir / run_id
-        changes = {**self._unsaved.pop(run_id, {}), **changes}
-        changes.pop("unsaved", None)
-        try:
-            manifest = read_manifest(run_dir)
-            if manifest is not None:
-                write_manifest(run_dir, {**manifest, **changes})
-        except OSError as error:
-            self._unsaved[run_id] = {**changes, "unsaved": str(error)}
+        # state is kept in memory, shown by runs(), and tried again with every
+        # later save and every runs() until it is in the folder.
+        for run_id, pending in list(self._unsaved.items()):
+            run_dir = self.runs_dir / run_id
+            state = {key: value for key, value in pending.items() if key != "unsaved"}
+            try:
+                manifest = read_manifest(run_dir)
+                if manifest is not None:
+                    write_manifest(run_dir, {**manifest, **state})
+                del self._unsaved[run_id]
+            except OSError as error:
+                self._unsaved[run_id] = {**state, "unsaved": str(error)}
 
     def _start(self, run_id: str):
         """Launch a queued run. None when it did not start; the run records why."""
@@ -583,7 +622,11 @@ class JobQueue:
         try:
             if manifest["kind"] != "generate":
                 # Checked when the run was made, and again now: the saved run
-                # may have been moved or emptied while this one waited.
+                # may have been moved or emptied while this one waited. The
+                # folder checked has to be the one the command reads.
+                if _reads(manifest) != manifest["source"]:
+                    raise ValueError(f"its command reads {_reads(manifest)}, not the saved "
+                                     f"run it names, {manifest['source']}.")
                 _finishable(manifest["source"])
             log = open(run_dir / LOG_NAME, "ab")
             process = subprocess.Popen(
@@ -657,17 +700,25 @@ def _has_weights(path: Path) -> bool:
     return path.is_file()
 
 
-def weights_report(paths: Mapping[str, str] | None = None) -> list[MissingWeights]:
+# generate.py loads this model only in the high-resolution pass of a cascade.
+CASCADE_ONLY_WEIGHTS = ("shape_flow_hr",)
+
+
+def weights_report(paths: Mapping[str, str] | None = None, *,
+                   cascade: bool = True) -> list[MissingWeights]:
     """Weight files generate.py will look for and not find, grouped by repository.
 
     The paths come from the resolver generate.py itself uses, so this cannot
-    disagree with it about where the Hub cache is.
+    disagree with it about where the Hub cache is. ``cascade=False`` asks what
+    a 512 run needs, which is everything but the high-resolution shape model.
     """
     if paths is None:
         from .production_model_loader import build_trellis_production_default_checkpoint_paths
 
         paths = build_trellis_production_default_checkpoint_paths()
-    absent = sorted(path for path in paths.values() if not _has_weights(Path(path)))
+    absent = sorted(path for role, path in paths.items()
+                    if (cascade or role not in CASCADE_ONLY_WEIGHTS)
+                    and not _has_weights(Path(path)))
     report = []
     for repo, gated in _WEIGHT_REPOS:
         folder = "models--" + repo.replace("/", "--")

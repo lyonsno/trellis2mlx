@@ -8,6 +8,8 @@ generation process is alive at a time.
 import argparse
 import json
 import os
+import re
+import shutil
 import signal
 import struct
 import subprocess
@@ -59,6 +61,21 @@ def _framed(body=b" " * 64, declared=None):
 def _scene(document):
     """A GLB whose scene description is ``document``."""
     return _framed(struct.pack("<I4s", len(document), b"JSON") + document)
+
+
+def _versioned(glb, version):
+    """``glb`` with another container version in its header."""
+    return glb[:4] + struct.pack("<I", version) + glb[8:]
+
+
+def _callback(blocks, name):
+    """A function the page registered, by name."""
+    return next(fn.fn for fn in blocks.fns.values() if fn.name == name)
+
+
+def _seen(queue, run_id):
+    """The run as the queue reports it, unsaved state included."""
+    return {run["id"]: run for run in queue.runs()}[run_id]
 
 
 def _until(probe, timeout=30):
@@ -195,6 +212,7 @@ def test_refinish_command_resumes_the_saved_run(tmp_path, monkeypatch):
     args = _parse_with(generate.main, command[1:], monkeypatch)
 
     assert args.resume == str(source)
+    assert args.resume_only is True  # never a fresh generation when the checkpoints are gone
     assert args.image is None
     assert (args.target_faces, args.texture_size) == (50_000, 2048)
     assert (args.no_hole_fill, args.repair_exterior_surface, args.simplify_first) == (True, True, True)
@@ -309,10 +327,11 @@ def test_runs_list_newest_first_and_skips_folders_without_a_manifest(tmp_path):
     lambda run: {**run, "command": ["python", 3]},
     lambda run: {**run, "created_ns": "yesterday"},
     lambda run: {**run, "started_at": "half past nine"},
+    lambda run: {**run, "started_at": "2026-12-31T17:27:07"},  # no UTC offset: cannot be subtracted
     lambda run: {**run, "exit_code": "zero"},
     lambda run: {**run, "pid": -1},
 ], ids=["schema-only", "id", "kind", "status", "command-text", "command-empty", "command-part",
-        "created", "started", "exit-code", "pid"])
+        "created", "started", "started-no-offset", "exit-code", "pid"])
 def test_a_damaged_run_folder_is_left_out_and_the_others_still_list(tmp_path, damage):
     runs = tmp_path / "runs"
     good = _fake_run(runs, tmp_path, seed=1)
@@ -379,6 +398,14 @@ def test_exit_zero_with_an_intact_glb_succeeds(tmp_path):
     _framed(b""),                      # a header and nothing else
     _scene(b"{not json"),              # the scene description does not parse
     _scene(b'{"asset": {"version": "2.0"}}'),  # a scene with no mesh in it
+    _scene(b'{"meshes": true}'),       # the rest are scenes a model loader rejects
+    _scene(b'{"meshes": [{}]}'),
+    _scene(b'{"meshes": [{"primitives": []}]}'),
+    _scene(b'{"meshes": [{"primitives": [{"attributes": {}}]}]}'),
+    _scene(b'{"meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}]}'),
+    _scene(b'{"meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],'
+           b' "accessors": [{"count": 0}]}'),  # a mesh with no vertices
+    _versioned(_glb(), 3),             # a container version no viewer here reads
 ])
 def test_exit_zero_without_an_intact_glb_fails(tmp_path, glb):
     status, detail = _finished(tmp_path, 0, glb)
@@ -415,6 +442,16 @@ def test_a_run_whose_ending_was_not_recorded_says_whether_it_left_a_model(tmp_pa
     (tmp_path / "output.glb").write_bytes(_glb())
     status, detail = webui.run_status(manifest, tmp_path, live=())
     assert status == "interrupted" and "complete model" in detail
+
+
+def test_a_run_recorded_as_queued_that_left_a_log_is_not_called_never_started(tmp_path):
+    # When no save succeeded, the folder still says "queued" after the run ran.
+    manifest = {"id": "run", "kind": "generate", "status": "queued"}
+    assert "before this run started" in webui.run_status(manifest, tmp_path, live=())[1]
+
+    (tmp_path / "log.txt").write_text("fake generator\n")
+    status, detail = webui.run_status(manifest, tmp_path, live=())
+    assert status == "interrupted" and "not recorded" in detail
 
 
 def test_a_leftover_glb_does_not_rescue_a_failed_process(tmp_path):
@@ -633,15 +670,135 @@ def test_a_run_whose_state_cannot_be_saved_is_still_seen_through(tmp_path, monke
 
         assert _wait(runs, queue, second["id"], {"succeeded", "failed"}, timeout=10)[0] == "succeeded"
         assert queue.live() == frozenset()
-        seen = {run["id"]: run for run in queue.runs()}[first["id"]]
-        status, detail = webui.run_status(seen, runs / first["id"], queue.live())
+        seen = _seen(queue, first["id"])
+        status, _ = webui.run_status(seen, runs / first["id"], queue.live())
     finally:
         queue.close()
 
     # Both generators ran to their end, one after the other.
     assert [line.split()[0] for line in trace.read_text().splitlines()] == ["start", "end"] * 2
     assert status == "succeeded"
-    assert ("No space left" in detail) == ("finished" in unsaved)
+    assert ("No space left" in webui.unsaved_warning(seen)) == ("finished" in unsaved)
+
+
+def test_the_page_says_when_a_runs_state_could_not_be_saved_until_it_is(tmp_path, monkeypatch):
+    pytest.importorskip("gradio")
+    import app
+
+    runs = tmp_path / "runs"
+    queue = webui.JobQueue(runs, cwd=REPO, env={"FAKE_GENERATE_DELAY": "0.2"})
+    try:
+        refresh = _callback(app.build_ui(queue, python=sys.executable, script=FAKE,
+                                         check_weights=False), "refresh")
+        first = _fake_run(runs, tmp_path, seed=1)
+        save, disk_is_full = webui.write_manifest, [True]
+
+        def full_disk(run_dir, manifest):
+            if disk_is_full[0] and manifest["id"] == first["id"]:
+                raise OSError(28, "No space left on device")
+            save(run_dir, manifest)
+
+        monkeypatch.setattr(webui, "write_manifest", full_disk)
+        queue.submit(first["id"])
+        _until(lambda: _seen(queue, first["id"])["status"] == "running")
+        during = refresh(first["id"], {})[1]
+        _until(lambda: _seen(queue, first["id"])["status"] == "finished")
+        after = refresh(first["id"], {})[1]
+
+        disk_is_full[0] = False  # the next redraw saves what it could not before
+        recovered = refresh(first["id"], {})[1]
+    finally:
+        queue.close()
+
+    assert "Running" in during and "No space left" in during
+    assert "Done" in after and "No space left" in after
+    assert "Done" in recovered and "No space left" not in recovered
+    assert webui.read_manifest(runs / first["id"])["status"] == "finished"
+
+
+def test_finishing_whose_command_reads_another_folder_than_its_saved_run_never_starts(tmp_path):
+    runs = tmp_path / "runs"
+    trace = tmp_path / "trace.txt"
+    source = tmp_path / "source"
+    _save_sphere(source)
+    queue = webui.JobQueue(runs, cwd=REPO, env={"FAKE_GENERATE_TRACE": str(trace)})
+    try:
+        run = webui.create_refinish_run(runs, webui.FinishSettings(), source,
+                                        python=sys.executable, script=FAKE)
+        run["command"][run["command"].index("--resume") + 1] = str(tmp_path / "absent")
+        (runs / run["id"] / "run.json").write_text(json.dumps(run))
+        queue.submit(run["id"])
+        status, detail = _wait(runs, queue, run["id"], {"succeeded", "failed"})
+    finally:
+        queue.close()
+
+    assert status == "failed" and "did not start" in detail
+    assert not trace.exists()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the generator imports MLX")
+def test_the_generator_asked_only_to_resume_refuses_a_folder_without_checkpoints(tmp_path):
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    done = subprocess.run(
+        [sys.executable, str(GENERATE), "--resume", str(empty), "--resume-only",
+         "--output", str(tmp_path / "out.glb")],
+        cwd=REPO, capture_output=True, text=True, timeout=300)
+
+    said = done.stdout + done.stderr
+    # Its own refusal, naming the folder: not a usage error, and not a fresh run.
+    assert done.returncode == 1, said
+    assert "--resume-only" in done.stderr and str(empty) in done.stderr
+    assert "usage:" not in said
+    assert "full pipeline" not in said and "random conditioning" not in said
+    assert not (tmp_path / "out.glb").exists()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the generator imports MLX")
+def test_a_refinish_whose_saved_run_vanishes_at_launch_generates_nothing(tmp_path, monkeypatch):
+    runs = tmp_path / "runs"
+    source = tmp_path / "source"
+    _save_sphere(source)
+    launch = subprocess.Popen
+
+    def vanish_then_launch(command, **options):
+        # After the queue has checked the saved run, before the generator reads it.
+        shutil.rmtree(source)
+        return launch(command, **options)
+
+    queue = webui.JobQueue(runs, cwd=REPO)
+    try:
+        run = webui.create_refinish_run(runs, webui.FinishSettings(), source,
+                                        python=sys.executable, script=GENERATE)
+        monkeypatch.setattr(webui.subprocess, "Popen", vanish_then_launch)
+        queue.submit(run["id"])
+        status, _ = _wait(runs, queue, run["id"], {"succeeded", "failed"}, timeout=300)
+    finally:
+        queue.close()
+
+    log = webui.read_log(runs / run["id"])
+    assert status == "failed", log
+    assert "--resume-only" in log and "usage:" not in log
+    assert "full pipeline" not in log and "random conditioning" not in log
+    assert not (runs / run["id"] / "output.glb").exists()
+
+
+def test_a_busy_folder_message_points_at_no_process_to_stop(tmp_path):
+    # A process id left in an old run.json may since belong to anything.
+    runs = tmp_path / "runs"
+    stale = _fake_run(runs, tmp_path)
+    webui.write_manifest(runs / stale["id"], {**stale, "status": "running", "pid": os.getpid()})
+    queue = webui.JobQueue(runs, cwd=REPO)
+    try:
+        with pytest.raises(webui.RunsFolderBusy) as caught:
+            webui.JobQueue(runs, cwd=REPO)
+    finally:
+        queue.close()
+
+    message = str(caught.value)
+    assert str(runs) in message
+    assert "kill" not in message
+    assert not re.search(rf"\b{os.getpid()}\b", message.replace(str(runs), ""))
 
 
 OWNER = """
@@ -661,18 +818,18 @@ def test_a_generator_that_outlives_a_killed_app_keeps_the_runs_folder(tmp_path):
     run = _fake_run(runs, tmp_path)
     env = {**os.environ, "PYTHONPATH": str(REPO), "FAKE_GENERATE_DELAY": "0.3",
            "FAKE_GENERATE_TRACE": str(trace)}
-    owner = subprocess.Popen([sys.executable, "-c", OWNER, str(runs), str(REPO), run["id"]],
-                             env=env)
-    generator = None
+    owner = generator = None
     try:
+        owner = subprocess.Popen(
+            [sys.executable, "-c", OWNER, str(runs), str(REPO), run["id"]], env=env)
         _until(lambda: trace.exists() and "start" in trace.read_text())
-        _until(lambda: webui.read_manifest(runs / run["id"])["status"] == "running")
         generator = int(trace.read_text().split()[1])
+        _until(lambda: webui.read_manifest(runs / run["id"])["status"] == "running")
         owner.kill()
         owner.wait()
         assert _alive(generator)
 
-        with pytest.raises(webui.RunsFolderBusy, match=run["id"]):
+        with pytest.raises(webui.RunsFolderBusy, match="in use"):
             webui.JobQueue(runs, cwd=REPO)
 
         _until(lambda: "end" in trace.read_text())
@@ -689,8 +846,11 @@ def test_a_generator_that_outlives_a_killed_app_keeps_the_runs_folder(tmp_path):
         finally:
             queue.close()
     finally:
-        owner.kill()
-        owner.wait()
+        if owner is not None:
+            owner.kill()
+            owner.wait()
+        if generator is None and trace.exists():
+            generator = int(trace.read_text().split()[1])
         if generator is not None and _alive(generator):
             os.kill(generator, signal.SIGKILL)
 
@@ -816,18 +976,40 @@ def test_missing_weights_are_reported_per_repository_with_a_download_command(tmp
     assert [item.gated for item in report if "dinov3" in item.repo] == [True]
 
 
-def test_no_weights_are_reported_missing_once_every_file_resolves(tmp_path):
+def _cached_weights(cache, absent=()):
+    """Weight paths in a Hub cache that holds every file but the ``absent`` roles'."""
     from trellmlx.production_model_loader import build_trellis_production_default_checkpoint_paths
 
-    for role, path in build_trellis_production_default_checkpoint_paths(hf_cache_root=tmp_path).items():
+    for role, path in build_trellis_production_default_checkpoint_paths(hf_cache_root=cache).items():
+        if role in absent:
+            continue
         target = Path(path)
         if role == "dinov3_image_encoder":
             target = target / "abc" / "model.safetensors"
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(b"weights")
+    return build_trellis_production_default_checkpoint_paths(hf_cache_root=cache)
 
-    paths = build_trellis_production_default_checkpoint_paths(hf_cache_root=tmp_path)
-    assert webui.weights_report(paths) == []
+
+def test_no_weights_are_reported_missing_once_every_file_resolves(tmp_path):
+    assert webui.weights_report(_cached_weights(tmp_path)) == []
+
+
+def test_a_512_run_does_not_wait_for_the_high_resolution_shape_weights(tmp_path):
+    # generate.py loads that model only in its cascade pass.
+    paths = _cached_weights(tmp_path, absent=("shape_flow_hr",))
+
+    assert webui.weights_report(paths, cascade=False) == []
+    [missing] = webui.weights_report(paths)
+    assert missing.repo == "microsoft/TRELLIS.2-4B"
+    assert missing.missing == (paths["shape_flow_hr"],)
+
+
+@pytest.mark.parametrize("role", ["shape_flow_lr", "texture_flow", "sparse_structure_decoder",
+                                  "dinov3_image_encoder"])
+def test_a_512_run_still_waits_for_every_weight_it_loads(tmp_path, role):
+    paths = _cached_weights(tmp_path, absent=(role,))
+    assert [item.missing for item in webui.weights_report(paths, cascade=False)] == [(paths[role],)]
 
 
 def test_memory_is_reported_in_gib():
@@ -849,23 +1031,29 @@ def test_the_interface_builds_without_launching(tmp_path):
         queue.close()
 
 
-def test_the_page_redraws_from_run_folders_even_when_one_is_damaged(tmp_path):
+@pytest.mark.parametrize("damage", [
+    lambda run: {"schema": webui.RUN_SCHEMA},
+    lambda run: {**run, "started_at": run["started_at"][:19]},  # the start lost its UTC offset
+], ids=["no-fields", "start-without-offset"])
+def test_the_page_redraws_from_run_folders_even_when_the_newest_is_damaged(tmp_path, damage):
     pytest.importorskip("gradio")
     import app
 
     runs = tmp_path / "runs"
     queue = webui.JobQueue(runs, cwd=REPO)
     try:
-        blocks = app.build_ui(queue, python=sys.executable, script=FAKE, check_weights=False)
-        refresh = next(fn.fn for fn in blocks.fns.values() if fn.name == "refresh")
+        refresh = _callback(app.build_ui(queue, python=sys.executable, script=FAKE,
+                                         check_weights=False), "refresh")
         empty = refresh(None, {})
 
         done = _fake_run(runs, tmp_path, seed=1)
-        queue.submit(done["id"])
-        _wait(runs, queue, done["id"], {"succeeded", "failed"})
-        damaged = _fake_run(runs, tmp_path, seed=2)
-        (runs / damaged["id"] / "run.json").write_text(json.dumps({"schema": webui.RUN_SCHEMA}))
-        drawn = refresh(done["id"], {})
+        newest = _fake_run(runs, tmp_path, seed=2)
+        for run in (done, newest):
+            queue.submit(run["id"])
+            _wait(runs, queue, run["id"], {"succeeded", "failed"})
+        saved = webui.read_manifest(runs / newest["id"])
+        (runs / newest["id"] / "run.json").write_text(json.dumps(damage(saved)))
+        drawn = refresh(None, {})  # a page that just opened shows the newest run it can
     finally:
         queue.close()
 
@@ -875,6 +1063,39 @@ def test_the_page_redraws_from_run_folders_even_when_one_is_damaged(tmp_path):
     assert "Done" in drawn[1]
     assert "fake generator, seed 1" in drawn[3]
     assert drawn[5] == str(runs / done["id"] / "output.glb")
+
+
+def test_only_cascade_runs_wait_for_the_high_resolution_shape_weights(tmp_path, monkeypatch):
+    gr = pytest.importorskip("gradio")
+    import app
+
+    absent = webui.MissingWeights("microsoft/TRELLIS.2-4B", ("slat_flow_1024.safetensors",))
+    monkeypatch.setattr(webui, "weights_report",
+                        lambda paths=None, *, cascade=True: [absent] if cascade else [])
+
+    def form(settings):
+        return (str(_image(tmp_path)), None, settings.seed, app._mode(settings), settings.steps,
+                settings.target_faces, settings.texture_size, settings.fill_holes,
+                settings.repair_exterior, settings.simplify_first, settings.keep_largest,
+                settings.remove_background, settings.quantize)
+
+    runs = tmp_path / "runs"
+    queue = webui.JobQueue(runs, cwd=REPO)
+    try:
+        blocks = app.build_ui(queue, python=sys.executable, script=FAKE)
+        start = _callback(blocks, "start_generation")
+        with pytest.raises(gr.Error, match="high-resolution"):
+            start(*form(webui.PRESETS["detailed"]))
+        start(*form(webui.PRESETS["preview"]))
+        [run] = webui.list_runs(runs)
+        status, detail = _wait(runs, queue, run["id"], {"succeeded", "failed"})
+        notice = _callback(blocks, "refresh")(None, {})[9]["value"]
+    finally:
+        queue.close()
+
+    assert status == "succeeded", detail
+    assert "512" in notice and "can't start yet" not in notice
+    assert "hf download microsoft/TRELLIS.2-4B" in notice
 
 
 def test_the_page_is_never_given_a_public_share_link(tmp_path, monkeypatch):

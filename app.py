@@ -77,11 +77,15 @@ def _duration(manifest, running):
     return f"{minutes}m {seconds:02d}s" if minutes else f"{seconds}s"
 
 
-def _weights_notice(report):
+def _weights_notice(report, preview_report):
+    """What to download. ``preview_report`` is what a 512 run alone is missing."""
     if not report:
         return ""
-    lines = ["**Model weights are missing, so new generations can't start yet.** "
-             "Refinishing a saved run still works. In a terminal:", "", "```bash"]
+    blocked = ("**Model weights are missing, so new generations can't start yet.**"
+               if preview_report else
+               "**The high-resolution shape weights are missing, so only 512 runs (the Preview "
+               "preset) can start.**")
+    lines = [f"{blocked} Refinishing a saved run still works. In a terminal:", "", "```bash"]
     for item in report:
         if item.gated:
             lines.append("hf auth login")
@@ -100,7 +104,7 @@ def _weights_notice(report):
 def build_ui(queue, *, python, script, check_weights=True):
     """The page, bound to one job queue and the generator it launches."""
     runs_dir = queue.runs_dir
-    weights_report = webui.weights_report if check_weights else list
+    weights_report = webui.weights_report if check_weights else (lambda cascade=True: [])
 
     def run_choices(runs, live):
         return [(f"{run['id']} · {HEADINGS[webui.run_status(run, runs_dir / run['id'], live)[0]]}",
@@ -127,7 +131,7 @@ def build_ui(queue, *, python, script, check_weights=True):
         if sources != seen.get("sources"):
             seen["sources"] = sources
             source_update = gr.update(choices=sources)
-        notice = _weights_notice(weights_report())
+        notice = _weights_notice(weights_report(), weights_report(cascade=False))
         notice_update = gr.skip()
         if notice != seen.get("notice"):
             seen["notice"] = notice
@@ -164,6 +168,10 @@ def build_ui(queue, *, python, script, check_weights=True):
             steps = " → ".join(
                 f"✓ {label}" if done else f"**{label}**" if i == current and status == "running"
                 else label for i, (label, done) in enumerate(progress))
+            # Kept apart from the per-state text above, which replaces the sentence.
+            warning = webui.unsaved_warning(manifest)
+            if warning:
+                detail = f"{detail}\n\n**{warning}**".strip()
             panel = (f"{heading}\n\n{detail}", steps,
                      webui.read_log(run_dir, LOG_TAIL_BYTES),
                      shlex.join(manifest.get("command", [])))
@@ -192,9 +200,14 @@ def build_ui(queue, *, python, script, check_weights=True):
         try:
             if not image:
                 raise ValueError("Add an image first.")
-            if weights_report():
-                raise ValueError("Model weights are missing. The notice at the top of the page "
-                                 "lists the download commands.")
+            # A 512 run never loads the high-resolution shape model.
+            if weights_report(cascade=mode != "512"):
+                raise ValueError(
+                    "Model weights are missing. The notice at the top of the page lists the "
+                    "download commands." if weights_report(cascade=False) else
+                    "The high-resolution shape weights are missing, so this cascade can't "
+                    "start. A 512 run can; the notice at the top of the page lists the "
+                    "download command.")
             settings = webui.GenerateSettings(
                 seed=_whole("Seed", seed), cascade=mode != "512",
                 resolution=int(mode) if mode != "512" else webui.GenerateSettings.resolution,
