@@ -240,7 +240,7 @@ def load_dinov3_weights(model: DINOv3ViT, weights_path: str):
         paths = [weights_path]
     else:
         import glob
-        paths = sorted(glob.glob(f"{weights_path}/*.safetensors"))
+        paths = sorted(glob.glob(f"{glob.escape(weights_path)}/*.safetensors"))
 
     # Load all tensors
     tensors = {}
