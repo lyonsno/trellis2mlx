@@ -1912,12 +1912,15 @@ def main():
         available = list_checkpoints(args.resume)
         print(f"Resuming from {args.resume} (stages: {', '.join(available)})", flush=True)
 
-        if args.resume_only and not (has_checkpoint(args.resume, "texture")
-                                     and has_checkpoint(args.resume, "mesh_raw")):
+        # Decided once: with --resume-only a folder that passes here and is
+        # emptied afterwards fails in the bound loader below, never falls through.
+        resumable = (has_checkpoint(args.resume, "texture")
+                     and has_checkpoint(args.resume, "mesh_raw"))
+        if args.resume_only and not resumable:
             raise SystemExit(f"--resume-only: {args.resume} lacks the mesh_raw and texture "
                              "checkpoints, so there is nothing to resume.")
 
-        if has_checkpoint(args.resume, "texture") and has_checkpoint(args.resume, "mesh_raw"):
+        if resumable:
             mesh_data, tex_data, resume_source_identity = (
                 _load_bound_resume_inputs(args.resume)
             )

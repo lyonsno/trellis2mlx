@@ -68,6 +68,26 @@ def _versioned(glb, version):
     return glb[:4] + struct.pack("<I", version) + glb[8:]
 
 
+def _rescened(change, keep_data=True):
+    """The small model with its scene description edited by ``change``."""
+    glb = _glb()
+    length = struct.unpack("<I", glb[12:16])[0]
+    scene = json.loads(glb[20:20 + length])
+    change(scene)
+    document = json.dumps(scene).encode()
+    document += b" " * (-len(document) % 4)
+    return _framed(struct.pack("<I4s", len(document), b"JSON") + document
+                   + (glb[20 + length:] if keep_data else b""))
+
+
+def _positions(scene):
+    return scene["accessors"][scene["meshes"][0]["primitives"][0]["attributes"]["POSITION"]]
+
+
+def _triangles(scene):
+    return scene["accessors"][scene["meshes"][0]["primitives"][0]["indices"]]
+
+
 def _callback(blocks, name):
     """A function the page registered, by name."""
     return next(fn.fn for fn in blocks.fns.values() if fn.name == name)
@@ -383,8 +403,10 @@ def _finished(tmp_path, exit_code, glb):
     return webui.run_status(manifest, run_dir, live=())
 
 
-def test_exit_zero_with_an_intact_glb_succeeds(tmp_path):
-    assert _finished(tmp_path, 0, _glb())[0] == "succeeded"
+@pytest.mark.parametrize("glb", [_glb(), _rescened(lambda scene: None)],
+                         ids=["exported", "rewritten-unchanged"])
+def test_exit_zero_with_an_intact_glb_succeeds(tmp_path, glb):
+    assert _finished(tmp_path, 0, glb)[0] == "succeeded"
 
 
 @pytest.mark.parametrize("glb", [
@@ -406,6 +428,11 @@ def test_exit_zero_with_an_intact_glb_succeeds(tmp_path):
     _scene(b'{"meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],'
            b' "accessors": [{"count": 0}]}'),  # a mesh with no vertices
     _versioned(_glb(), 3),             # a container version no viewer here reads
+    # A real model with one thing wrong that the loader the generator exports with refuses.
+    _rescened(lambda scene: _positions(scene).pop("type")),
+    _rescened(lambda scene: _positions(scene).update(bufferView=99)),
+    _rescened(lambda scene: _triangles(scene).update(count=0)),  # vertices, and no triangle
+    _rescened(lambda scene: None, keep_data=False),              # the vertex data is gone
 ])
 def test_exit_zero_without_an_intact_glb_fails(tmp_path, glb):
     status, detail = _finished(tmp_path, 0, glb)
@@ -716,16 +743,31 @@ def test_the_page_says_when_a_runs_state_could_not_be_saved_until_it_is(tmp_path
     assert webui.read_manifest(runs / first["id"])["status"] == "finished"
 
 
-def test_finishing_whose_command_reads_another_folder_than_its_saved_run_never_starts(tmp_path):
+@pytest.mark.parametrize("kind, tamper", [
+    ("refinish", lambda command, other: command.__setitem__(command.index("--resume") + 1, other)),
+    ("refinish", lambda command, other: command.append(f"--resume={other}")),  # the last one wins
+    ("refinish", lambda command, other: command.remove("--resume-only")),
+    ("rebuild", lambda command, other: command.__setitem__(3, other)),
+    ("rebuild", lambda command, other: command.append("--no-such-option")),
+], ids=["another-folder", "second-resume", "not-strict", "rebuild-another-folder",
+        "rebuild-extra-option"])
+def test_a_finishing_command_that_is_not_the_one_its_run_records_never_starts(
+        tmp_path, kind, tamper):
+    # The queue launches a finishing command only if it is the one this module
+    # builds from the run's own settings and saved run.
     runs = tmp_path / "runs"
     trace = tmp_path / "trace.txt"
     source = tmp_path / "source"
     _save_sphere(source)
     queue = webui.JobQueue(runs, cwd=REPO, env={"FAKE_GENERATE_TRACE": str(trace)})
     try:
-        run = webui.create_refinish_run(runs, webui.FinishSettings(), source,
-                                        python=sys.executable, script=FAKE)
-        run["command"][run["command"].index("--resume") + 1] = str(tmp_path / "absent")
+        if kind == "refinish":
+            run = webui.create_refinish_run(runs, webui.FinishSettings(), source,
+                                            python=sys.executable, script=FAKE)
+        else:
+            run = webui.create_rebuild_run(runs, webui.RebuildSettings(), source,
+                                           python=sys.executable)
+        tamper(run["command"], str(tmp_path / "absent"))
         (runs / run["id"] / "run.json").write_text(json.dumps(run))
         queue.submit(run["id"])
         status, detail = _wait(runs, queue, run["id"], {"succeeded", "failed"})
@@ -733,7 +775,71 @@ def test_finishing_whose_command_reads_another_folder_than_its_saved_run_never_s
         queue.close()
 
     assert status == "failed" and "did not start" in detail
-    assert not trace.exists()
+    assert not trace.exists() and not (runs / run["id"] / "log.txt").exists()
+
+
+SECOND_DECISION = """
+import shutil, sys
+import trellmlx.checkpoint as checkpoint
+
+source, real, asked = sys.argv[1], checkpoint.has_checkpoint, []
+
+def has_checkpoint(folder, stage):
+    if len(asked) == 2:
+        raise SystemExit("the generator decided twice whether it can resume")
+    asked.append(stage)
+    found = real(folder, stage)
+    if len(asked) == 2:
+        shutil.rmtree(source)  # gone once the generator has decided it can resume
+    return found
+
+checkpoint.has_checkpoint = has_checkpoint
+import generate
+sys.argv = ["generate.py", "--resume", source, "--resume-only", "--output", sys.argv[2]]
+generate.main()
+"""
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the generator imports MLX")
+def test_the_generator_asked_only_to_resume_decides_once(tmp_path):
+    # One decision governs both the refusal and the resume, so checkpoints
+    # that vanish after it cannot send the generator on into a fresh run.
+    source = tmp_path / "source"
+    _save_sphere(source)
+    done = subprocess.run(
+        [sys.executable, "-c", SECOND_DECISION, str(source), str(tmp_path / "out.glb")],
+        cwd=REPO, env={**os.environ, "PYTHONPATH": str(REPO)},
+        capture_output=True, text=True, timeout=300)
+
+    said = done.stdout + done.stderr
+    assert done.returncode != 0
+    assert "decided twice" not in said and "full pipeline" not in said
+    assert "resume source is missing required files" in said
+    assert not (tmp_path / "out.glb").exists()
+
+
+def test_state_that_could_not_be_read_back_is_kept_until_it_is_saved(tmp_path):
+    # The save reads run.json first. Failing to read it is not having saved.
+    runs = tmp_path / "runs"
+    queue = webui.JobQueue(runs, cwd=REPO, env={"FAKE_GENERATE_DELAY": "0.2"})
+    try:
+        run = _fake_run(runs, tmp_path)
+        record = runs / run["id"] / "run.json"
+        queue.submit(run["id"])
+        _until(lambda: webui.read_manifest(runs / run["id"])["status"] == "running")
+        record.chmod(0)
+        try:
+            _until(lambda: queue.live() == frozenset())
+        finally:
+            record.chmod(0o644)
+        seen = _seen(queue, run["id"])  # the redraw after the folder is readable again
+        saved = webui.read_manifest(runs / run["id"])
+    finally:
+        queue.close()
+
+    assert seen["status"] == "finished" and seen["exit_code"] == 0
+    assert webui.unsaved_warning(seen) == ""
+    assert saved["status"] == "finished" and saved["exit_code"] == 0
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="the generator imports MLX")
@@ -797,6 +903,8 @@ def test_a_busy_folder_message_points_at_no_process_to_stop(tmp_path):
 
     message = str(caught.value)
     assert str(runs) in message
+    # Nor at a second runs folder, which would let two generations run at once.
+    assert "--runs-dir" not in message
     assert "kill" not in message
     assert not re.search(rf"\b{os.getpid()}\b", message.replace(str(runs), ""))
 
@@ -1063,6 +1171,37 @@ def test_the_page_redraws_from_run_folders_even_when_the_newest_is_damaged(tmp_p
     assert "Done" in drawn[1]
     assert "fake generator, seed 1" in drawn[3]
     assert drawn[5] == str(runs / done["id"] / "output.glb")
+
+
+def test_the_page_redraws_when_an_older_runs_model_cannot_be_read(tmp_path):
+    pytest.importorskip("gradio")
+    import app
+
+    runs = tmp_path / "runs"
+    queue = webui.JobQueue(runs, cwd=REPO)
+    try:
+        refresh = _callback(app.build_ui(queue, python=sys.executable, script=FAKE,
+                                         check_weights=False), "refresh")
+        older = _fake_run(runs, tmp_path, seed=1)
+        newest = _fake_run(runs, tmp_path, seed=2)
+        for run in (older, newest):
+            queue.submit(run["id"])
+            assert _wait(runs, queue, run["id"], {"succeeded", "failed"})[0] == "succeeded"
+        unreadable = runs / older["id"] / "output.glb"
+        unreadable.chmod(0)
+        try:
+            healthy = refresh(newest["id"], {})
+            blocked = refresh(older["id"], {})
+        finally:
+            unreadable.chmod(0o644)
+    finally:
+        queue.close()
+
+    # refresh returns: run list, status, stages, log, command, model, ...
+    assert {label.split(" · ")[1] for label, _ in healthy[0]["choices"]} == {"Done", "Failed"}
+    assert "Done" in healthy[1] and healthy[5] == str(runs / newest["id"] / "output.glb")
+    assert "Failed" in blocked[1] and "cannot be read" in blocked[1]
+    assert blocked[5] is None
 
 
 def test_only_cascade_runs_wait_for_the_high_resolution_shape_weights(tmp_path, monkeypatch):

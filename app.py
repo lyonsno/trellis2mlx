@@ -149,12 +149,16 @@ def build_ui(queue, *, python, script, check_weights=True):
             # A run cut off by the app closing may still have finished its model.
             has_model = status == "succeeded" or (
                 status == "interrupted" and webui.glb_problem(glb) is None)
+            try:
+                model = glb.stat() if has_model else None
+            except OSError:  # gone since it was judged
+                model = None
             heading = f"### {HEADINGS[status]}"
             took = _duration(manifest, status == "running")
             if took and status != "queued":
                 heading += f" · {took}"
-            if status == "succeeded":
-                detail = f"{_size(glb.stat().st_size)} · `{glb}`"
+            if status == "succeeded" and model:
+                detail = f"{_size(model.st_size)} · `{glb}`"
             elif status == "running":
                 detail = ""
             elif status in ("failed", "interrupted"):
@@ -175,7 +179,7 @@ def build_ui(queue, *, python, script, check_weights=True):
             panel = (f"{heading}\n\n{detail}", steps,
                      webui.read_log(run_dir, LOG_TAIL_BYTES),
                      shlex.join(manifest.get("command", [])))
-            result = (str(glb), glb.stat().st_mtime_ns) if has_model else (selected, status)
+            result = (str(glb), model.st_mtime_ns) if model else (selected, status)
             stoppable = status in ("queued", "running")
 
         # Sending the GLB again on every tick would make the viewer reload it.

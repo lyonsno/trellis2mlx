@@ -32,7 +32,7 @@ __all__ = [
     "create_generate_run", "create_rebuild_run", "create_refinish_run",
     "generate_command", "glb_problem", "list_runs", "memory_gib", "read_log",
     "read_manifest", "rebuild_command", "refinish_command", "refinish_sources",
-    "replace", "run_status", "stage_progress", "weights_report",
+    "replace", "run_status", "stage_progress", "unsaved_warning", "weights_report",
 ]
 
 RUN_SCHEMA = "trellis2mlx.ui_run.v1"
@@ -264,14 +264,17 @@ def _well_formed(manifest: Mapping, folder: str) -> bool:
     )
 
 
-def _reads(manifest: Mapping) -> str | None:
-    """The checkpoint folder a finishing run's command will read."""
-    command = manifest["command"]
-    before = "--resume" if manifest["kind"] == "refinish" else "trellmlx.finishing"
-    try:
-        return command[command.index(before) + 1]
-    except (ValueError, IndexError):
-        return None
+def _finishing_command(manifest: Mapping, run_dir: Path) -> list[str]:
+    """The command this module builds from a finishing run's own settings and saved run."""
+    command, settings = manifest["command"], manifest.get("settings")
+    if not isinstance(settings, dict):
+        raise ValueError("its settings were not recorded.")
+    if manifest["kind"] == "rebuild":
+        return rebuild_command(RebuildSettings(**settings), manifest["source"],
+                               output=run_dir / OUTPUT_NAME, python=command[0])
+    return refinish_command(FinishSettings(**settings), manifest["source"],
+                            output=run_dir / OUTPUT_NAME, checkpoints=run_dir / CHECKPOINTS_NAME,
+                            python=command[0], script=command[1] if len(command) > 1 else "")
 
 
 def _create_run(run_dir: Path, kind: str, settings, command: list[str], **extra) -> dict:
@@ -361,61 +364,43 @@ def read_log(run_dir, tail_bytes: int | None = None) -> str:
 
 
 def glb_problem(path) -> str | None:
-    """Why ``path`` is not a GLB a viewer can open, or None when it is one."""
+    """Why ``path`` is not a model the page can show, or None when it is one."""
     path = Path(path)
-    if not path.is_file():
-        return "it wrote no GLB"
-    stat = path.stat()
-    return _glb_problem(str(path), stat.st_size, stat.st_mtime_ns)
+    try:
+        if not path.is_file():
+            return "it wrote no GLB"
+        stat = path.stat()
+        # The change time is in the key so a file whose permissions change is judged again.
+        return _glb_problem(str(path), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    except OSError as error:
+        return f"the GLB cannot be read ({error.strerror or error})"
 
 
-@functools.lru_cache(maxsize=64)  # the page asks again every two seconds
-def _glb_problem(path: str, size: int, modified: int) -> str | None:
+@functools.lru_cache(maxsize=4096)  # the page asks about every run every two seconds
+def _glb_problem(path: str, size: int, modified: int, changed: int) -> str | None:
     if size == 0:
         return "the GLB is empty"
     with open(path, "rb") as glb:
-        header = glb.read(20)
-        if len(header) < 12 or header[:4] != b"glTF":
-            return "the output is not a GLB"
-        version, declared = struct.unpack("<II", header[4:12])
-        if version != 2:
-            return f"the GLB is container version {version}, which viewers do not read"
-        if declared != size:
-            return f"the GLB is incomplete ({size:,} of {declared:,} bytes)"
-        # A GLB opens with its scene description as JSON; the mesh data follows.
-        if len(header) < 20 or header[16:20] != b"JSON":
-            return "the GLB has no scene description"
-        try:
-            scene = json.loads(glb.read(struct.unpack("<I", header[12:16])[0]))
-        except ValueError:
-            return "the GLB's scene description cannot be read"
-    if not isinstance(scene, dict):
-        return "the GLB's scene description cannot be read"
-    return _mesh_problem(scene)
+        header = glb.read(12)
+    if len(header) < 12 or header[:4] != b"glTF":
+        return "the output is not a GLB"
+    declared = struct.unpack("<I", header[8:12])[0]
+    if declared != size:
+        return f"the GLB is incomplete ({size:,} of {declared:,} bytes)"
+    # The judge is the library generate.py exports with. If it cannot read the
+    # geometry back, or finds no triangle, there is no model to show. Textures
+    # are not decoded: a 58 MB GLB with 4K maps took about 10 ms.
+    import trimesh
 
-
-def _mesh_problem(scene: Mapping) -> str | None:
-    # The least a viewer needs from the scene description: every mesh has a
-    # part, and every part names vertex positions that hold a vertex. The
-    # vertex data itself, after the description, is not read.
-    meshes, accessors = scene.get("meshes"), scene.get("accessors")
-    if not isinstance(meshes, list) or not meshes:
-        return "the GLB holds no mesh"
-    for mesh in meshes:
-        parts = mesh.get("primitives") if isinstance(mesh, dict) else None
-        if not isinstance(parts, list) or not parts:
-            return "a mesh in the GLB has no geometry"
-        for part in parts:
-            attributes = part.get("attributes") if isinstance(part, dict) else None
-            position = attributes.get("POSITION") if isinstance(attributes, dict) else None
-            if (not _whole_number(position) or not isinstance(accessors, list)
-                    or not 0 <= position < len(accessors)):
-                return "a mesh in the GLB has no vertex positions"
-            vertices = accessors[position]
-            count = vertices.get("count") if isinstance(vertices, dict) else None
-            if not _whole_number(count) or count < 1:
-                return "a mesh in the GLB has no vertices"
-    return None
+    try:
+        loaded = trimesh.load(path, process=False, skip_materials=True)
+        parts = loaded.geometry.values() if isinstance(loaded, trimesh.Scene) else [loaded]
+        triangles = sum(len(getattr(part, "faces", ())) for part in parts)
+    except OSError:
+        raise
+    except Exception as error:  # whatever the loader raises on a scene it cannot read
+        return f"the GLB cannot be loaded ({type(error).__name__}: {error})"
+    return None if triangles else "the GLB holds no triangles"
 
 
 def _exit_detail(code) -> str:
@@ -495,9 +480,10 @@ class RunsFolderBusy(RuntimeError):
 def _busy(runs_dir: Path) -> str:
     # The lock says the folder is held, not by which process. A process id
     # left in an old run.json may since belong to anything, so none is named.
+    # Nor is another runs folder offered: that would run two generations at once.
     return (f"{runs_dir} is in use. If a trellis2mlx app is open on this folder, use that one. "
             "If none is, an earlier app closed without stopping its run and that run is still "
-            "going: start again once it ends. A different --runs-dir also works.")
+            "going: start again once it ends.")
 
 
 class JobQueue:
@@ -600,14 +586,19 @@ class JobQueue:
     def _save(self) -> None:
         # A save that fails (a full disk, say) must not stop the worker: the
         # state is kept in memory, shown by runs(), and tried again with every
-        # later save and every runs() until it is in the folder.
+        # later save and every runs(). It is let go only once it is in the
+        # folder, or the folder is gone.
         for run_id, pending in list(self._unsaved.items()):
             run_dir = self.runs_dir / run_id
             state = {key: value for key, value in pending.items() if key != "unsaved"}
             try:
                 manifest = read_manifest(run_dir)
-                if manifest is not None:
-                    write_manifest(run_dir, {**manifest, **state})
+                if manifest is None and not run_dir.is_dir():
+                    del self._unsaved[run_id]  # the run was removed
+                    continue
+                if manifest is None:  # not read is not saved; it may be readable later
+                    raise OSError("its run.json could not be read")
+                write_manifest(run_dir, {**manifest, **state})
                 del self._unsaved[run_id]
             except OSError as error:
                 self._unsaved[run_id] = {**state, "unsaved": str(error)}
@@ -621,19 +612,19 @@ class JobQueue:
         log = None
         try:
             if manifest["kind"] != "generate":
-                # Checked when the run was made, and again now: the saved run
-                # may have been moved or emptied while this one waited. The
-                # folder checked has to be the one the command reads.
-                if _reads(manifest) != manifest["source"]:
-                    raise ValueError(f"its command reads {_reads(manifest)}, not the saved "
-                                     f"run it names, {manifest['source']}.")
-                _finishable(manifest["source"])
+                # Built again from the run's own settings and saved run. That
+                # checks the saved run still holds its checkpoints (it may have
+                # been moved or emptied while this one waited), and the run is
+                # launched only if run.json's command is exactly that command:
+                # one source, the strict resume, nothing added.
+                if _finishing_command(manifest, run_dir) != manifest["command"]:
+                    raise ValueError("its command is not the one its settings and saved run give.")
             log = open(run_dir / LOG_NAME, "ab")
             process = subprocess.Popen(
                 manifest["command"], cwd=self._cwd, env=self._env, stdout=log,
                 stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                 pass_fds=(self._lock_file.fileno(),))  # the generator shares the folder lock
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, TypeError) as error:
             if log is not None:
                 log.close()
             self._record(run_id, status="finished", error=str(error), finished_at=_now())
