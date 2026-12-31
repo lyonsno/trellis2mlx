@@ -25,6 +25,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest"]
 image = ["torch", "torchvision", "transformers"]
+ui = ["gradio>=6"]
 
 [tool.setuptools.packages.find]
 include = ["trellmlx*"]

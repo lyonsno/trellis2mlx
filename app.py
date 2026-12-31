@@ -1,0 +1,409 @@
+"""A local web interface for trellis2mlx.
+
+    uv pip install -e ".[ui]"
+    python app.py
+
+Generation runs as a child process, one run at a time. Every run keeps its
+image, command, log, checkpoints and GLB in its own folder under --runs-dir,
+so anything started here can be repeated or continued from a terminal.
+"""
+import argparse
+import atexit
+import random
+import shlex
+import signal
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+import gradio as gr
+
+from trellmlx import webui
+
+REPO = Path(__file__).resolve().parent
+LOG_TAIL_BYTES = 48_000  # what the page shows; the whole log stays in the run folder
+FAILURE_LINES = 12  # log lines repeated beside the status of a run that failed
+# Keeps the log box on its newest line unless the reader has scrolled up to read.
+FOLLOW_LOG = """() => {
+  const box = document.querySelector('#run-log textarea');
+  if (!box) return;
+  if (!box.dataset.follow) {
+    box.dataset.follow = 'yes';
+    box.addEventListener('scroll', () => {
+      const atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 30;
+      box.dataset.follow = atEnd ? 'yes' : 'no';
+    });
+  }
+  if (box.dataset.follow === 'yes') box.scrollTop = box.scrollHeight;
+}"""
+
+MODES = [("512, single pass", "512"), ("768 cascade", "768"), ("1024 cascade", "1024")]
+TEXTURE_SIZES = [512, 1024, 2048, 4096]
+HEADINGS = {"queued": "Queued", "running": "Running", "succeeded": "Done", "failed": "Failed",
+            "cancelled": "Stopped", "interrupted": "Interrupted"}
+MEMORY_NOTE = (
+    "This Mac has {memory:.0f} GB of memory. How much a run needs depends on the object: the "
+    "textured shoe cascade peaked at 6.75 GB on a 16 GB M2 Pro, and one 768 run of a complex "
+    "object peaked at 63.8 GiB. Start with Preview, then refinish or go Detailed.")
+
+
+def _whole(name, value):
+    """Turn a form value into an int, refusing anything that is not a whole number."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} needs a whole number.") from None
+    if number != int(number):
+        raise ValueError(f"{name} needs a whole number, not {value}.")
+    return int(number)
+
+
+def _mode(settings):
+    return str(settings.resolution) if settings.cascade else "512"
+
+
+def _size(count):
+    return f"{count / 1e6:.1f} MB" if count >= 1e6 else f"{max(1, round(count / 1e3))} KB"
+
+
+def _duration(manifest):
+    started = manifest.get("started_at")
+    if not started:
+        return ""
+    finished = manifest.get("finished_at")
+    end = datetime.fromisoformat(finished) if finished else datetime.now(timezone.utc)
+    seconds = max(0, int((end - datetime.fromisoformat(started)).total_seconds()))
+    minutes, seconds = divmod(seconds, 60)
+    return f"{minutes}m {seconds:02d}s" if minutes else f"{seconds}s"
+
+
+def _weights_notice(report):
+    if not report:
+        return ""
+    lines = ["**Model weights are missing, so new generations can't start yet.** "
+             "Refinishing a saved run still works. In a terminal:", "", "```bash"]
+    for item in report:
+        if item.gated:
+            lines.append("hf auth login")
+        if item.repo:
+            lines.append(item.command)
+    lines.append("```")
+    for item in report:
+        if item.gated:
+            lines.append(f"`{item.repo}` is gated: request access at "
+                         f"https://huggingface.co/{item.repo} before logging in.")
+        if not item.repo:
+            lines.append("Not found: " + ", ".join(f"`{path}`" for path in item.missing))
+    return "\n".join(lines)
+
+
+def build_ui(queue, *, python, script, check_weights=True):
+    """The page, bound to one job queue and the generator it launches."""
+    runs_dir = queue.runs_dir
+    weights_report = webui.weights_report if check_weights else list
+
+    def run_choices(live):
+        return [(f"{run['id']} · {HEADINGS[webui.run_status(run, runs_dir / run['id'], live)[0]]}",
+                 run["id"]) for run in webui.list_runs(runs_dir)]
+
+    def source_choices():
+        return [(run["id"], str(runs_dir / run["id"] / webui.CHECKPOINTS_NAME))
+                for run in webui.refinish_sources(runs_dir)]
+
+    def refresh(selected, seen):
+        """Redraw the result panel from the run folders. Runs on a timer."""
+        seen = dict(seen or {})
+        live = queue.live()
+        choices = run_choices(live)
+        ids = [run_id for _, run_id in choices]
+        if selected not in ids:
+            selected = ids[0] if ids else None
+        run_update = gr.skip()
+        if (choices, selected) != seen.get("runs"):
+            seen["runs"] = (choices, selected)
+            run_update = gr.update(choices=choices, value=selected)
+        sources = source_choices()
+        source_update = gr.skip()
+        if sources != seen.get("sources"):
+            seen["sources"] = sources
+            source_update = gr.update(choices=sources)
+        notice = _weights_notice(weights_report())
+        notice_update = gr.skip()
+        if notice != seen.get("notice"):
+            seen["notice"] = notice
+            notice_update = gr.update(value=notice, visible=bool(notice))
+
+        if selected is None:
+            result = (None, "none")
+            panel = ("No runs yet. Add an image and press **Generate**.", "", "", "")
+            stoppable = False
+        else:
+            run_dir = runs_dir / selected
+            manifest = webui.read_manifest(run_dir) or {}
+            status, detail = webui.run_status(manifest, run_dir, live)
+            glb = run_dir / manifest.get("output", webui.OUTPUT_NAME)
+            heading = f"### {HEADINGS[status]}"
+            took = _duration(manifest)
+            if took and status != "queued":
+                heading += f" · {took}"
+            if status == "succeeded":
+                detail = f"{_size(glb.stat().st_size)} · `{glb}`"
+            elif status == "running":
+                detail = ""
+            elif status in ("failed", "interrupted"):
+                # The full log is further down the page; its end is usually the reason.
+                last = "\n".join(webui.read_log(run_dir, LOG_TAIL_BYTES).splitlines()[-FAILURE_LINES:])
+                detail += f" Folder: `{run_dir}`"
+                if last.strip():
+                    detail += f"\n\nThe log ends with:\n\n~~~~text\n{last}\n~~~~"
+            progress = webui.stage_progress(manifest, run_dir)
+            current = next((i for i, (_, done) in enumerate(progress) if not done), None)
+            steps = " → ".join(
+                f"✓ {label}" if done else f"**{label}**" if i == current and status == "running"
+                else label for i, (label, done) in enumerate(progress))
+            panel = (f"{heading}\n\n{detail}", steps,
+                     webui.read_log(run_dir, LOG_TAIL_BYTES),
+                     shlex.join(manifest.get("command", [])))
+            result = (str(glb), glb.stat().st_mtime_ns) if status == "succeeded" else (selected, status)
+            stoppable = status in ("queued", "running")
+
+        # Sending the GLB again on every tick would make the viewer reload it.
+        viewer_update = download_update = gr.skip()
+        if result != seen.get("result"):
+            seen["result"] = result
+            path = result[0] if isinstance(result[1], int) else None
+            viewer_update = path
+            download_update = gr.update(value=path, visible=path is not None)
+        return (run_update, *panel, viewer_update, download_update,
+                gr.update(visible=stoppable), source_update, notice_update, seen)
+
+    def apply_preset(name):
+        settings = webui.PRESETS[name]
+        return (_mode(settings), settings.steps, settings.target_faces, settings.texture_size,
+                settings.fill_holes, settings.repair_exterior, settings.simplify_first,
+                settings.keep_largest, settings.remove_background, settings.quantize,
+                settings.max_tokens)
+
+    def start_generation(image, more_views, seed, mode, steps, target_faces, texture_size,
+                         fill_holes, repair_exterior, simplify_first, keep_largest,
+                         remove_background, quantize, max_tokens):
+        try:
+            if not image:
+                raise ValueError("Add an image first.")
+            if weights_report():
+                raise ValueError("Model weights are missing. The notice at the top of the page "
+                                 "lists the download commands.")
+            settings = webui.GenerateSettings(
+                seed=_whole("Seed", seed), cascade=mode != "512",
+                resolution=int(mode) if mode != "512" else webui.GenerateSettings.resolution,
+                steps=_whole("Steps", steps), target_faces=_whole("Target faces", target_faces),
+                texture_size=_whole("Texture size", texture_size), fill_holes=bool(fill_holes),
+                repair_exterior=bool(repair_exterior), simplify_first=bool(simplify_first),
+                keep_largest=bool(keep_largest), remove_background=bool(remove_background),
+                quantize=_whole("Quantization", quantize),
+                max_tokens=_whole("Token budget", max_tokens))
+            preset = next((name for name, known in webui.PRESETS.items()
+                           if webui.replace(known, seed=settings.seed) == settings), None)
+            run = webui.create_generate_run(runs_dir, settings, [image, *(more_views or [])],
+                                            python=python, script=script, preset=preset)
+            queue.submit(run["id"])
+        except ValueError as error:
+            raise gr.Error(str(error), print_exception=False) from None
+        gr.Info(f"Queued {run['id']}.", duration=4)
+        return gr.update(choices=run_choices(queue.live()), value=run["id"])
+
+    def start_finishing(source, method, target_faces, texture_size, fill_holes, repair_exterior,
+                        simplify_first, keep_largest, project_back):
+        try:
+            if not source:
+                raise ValueError("Pick a saved run, or paste the path of a checkpoint folder.")
+            faces = _whole("Target faces", target_faces)
+            size = _whole("Texture size", texture_size)
+            if method == "rebuild":
+                run = webui.create_rebuild_run(
+                    runs_dir, webui.RebuildSettings(faces, size, float(project_back)),
+                    source, python=python)
+            else:
+                run = webui.create_refinish_run(
+                    runs_dir, webui.FinishSettings(faces, size, bool(fill_holes),
+                                                   bool(repair_exterior), bool(simplify_first),
+                                                   bool(keep_largest)),
+                    source, python=python, script=script)
+            queue.submit(run["id"])
+        except ValueError as error:
+            raise gr.Error(str(error), print_exception=False) from None
+        gr.Info(f"Queued {run['id']}.", duration=4)
+        return gr.update(choices=run_choices(queue.live()), value=run["id"])
+
+    def stop(selected):
+        if selected and queue.cancel(selected):
+            gr.Info("Stopping the run.", duration=4)
+        else:
+            gr.Warning("That run is not running.", duration=4)
+
+    def show_method(method):
+        cleanup = gr.update(visible=method == "refinish")
+        return cleanup, cleanup, cleanup, cleanup, gr.update(visible=method == "rebuild")
+
+    preview = webui.PRESETS["preview"]
+    with gr.Blocks(title="trellis2mlx", analytics_enabled=False) as blocks:
+        gr.Markdown("# trellis2mlx\nTurn an image into a textured 3D model on this Mac. "
+                    f"Runs are kept in `{runs_dir}`.")
+        notice = gr.Markdown(visible=False)
+        seen = gr.State({})
+        with gr.Row():
+            with gr.Column(scale=4, min_width=340):
+                with gr.Tab("Generate"):
+                    image = gr.Image(type="filepath", image_mode=None, label="Image of one object",
+                                     sources=["upload", "clipboard"], height=260)
+                    gr.Examples([[str(REPO / "assets" / "shoe_input.png")]], inputs=[image],
+                                label="Or try this one", cache_examples=False)
+                    preset = gr.Radio([("Preview", "preview"), ("Detailed", "detailed")],
+                                      value="preview", label="Preset",
+                                      info="Preview: 512, 8 steps, 100K faces, 512 maps. "
+                                           "Detailed: 768 cascade, 12 steps, 500K faces, 4K maps.")
+                    with gr.Row():
+                        seed = gr.Number(preview.seed, label="Seed", precision=0, minimum=0,
+                                         info="A different seed gives a different object.")
+                        new_seed = gr.Button("New seed", scale=0, min_width=110, size="sm")
+                    with gr.Accordion("Settings", open=False):
+                        mode = gr.Radio(MODES, value=_mode(preview), label="Resolution",
+                                        info="Cascades add a high-resolution pass: more detail, "
+                                             "more time and memory.")
+                        steps = gr.Number(preview.steps, label="Steps", precision=0, minimum=1,
+                                          info="Sampling work per stage.")
+                        target_faces = gr.Number(
+                            preview.target_faces, label="Target faces", precision=0, minimum=0,
+                            info="Detail kept when simplifying. 0 keeps every face.")
+                        texture_size = gr.Dropdown(
+                            TEXTURE_SIZES, value=preview.texture_size, label="Texture size",
+                            allow_custom_value=True, info="Baked map resolution in pixels.")
+                        simplify_first = gr.Checkbox(preview.simplify_first, label="Simplify before cleanup",
+                                                     info="Much faster on large meshes.")
+                        fill_holes = gr.Checkbox(preview.fill_holes, label="Fill holes",
+                                                 info="Patches small openings; can add many faces.")
+                        repair_exterior = gr.Checkbox(preview.repair_exterior,
+                                                      label="Repair inside-out surfaces")
+                        keep_largest = gr.Checkbox(preview.keep_largest, label="Keep only the largest piece",
+                                                   info="Drops floors, floaters and extra objects.")
+                        remove_background = gr.Checkbox(
+                            preview.remove_background, label="Remove the background",
+                            info="An image that already has transparency keeps its own cutout.")
+                        quantize = gr.Radio([("Full", 0), ("8-bit", 8), ("4-bit", 4)],
+                                            value=preview.quantize, label="Flow model weights",
+                                            info="Experimental. Smaller weights in memory; not faster.")
+                        max_tokens = gr.Number(
+                            preview.max_tokens, label="Token budget", precision=0, minimum=1,
+                            info="A cascade drops to a lower resolution when the object exceeds this.")
+                        more_views = gr.File(label="More views of the same object (optional)",
+                                             file_count="multiple", file_types=["image"],
+                                             type="filepath", height=120)
+                    gr.Markdown(MEMORY_NOTE.format(memory=webui.memory_gib()))
+                    generate = gr.Button("Generate", variant="primary")
+                with gr.Tab("Refinish"):
+                    gr.Markdown("Change the face count or texture size of a run that already "
+                                "generated, without running the models again.")
+                    source = gr.Dropdown(source_choices(), label="Saved run", allow_custom_value=True,
+                                         info="Or paste the path of a checkpoint folder made "
+                                              "with --save-checkpoints.")
+                    method = gr.Radio(
+                        [("Simplify and bake again", "refinish"),
+                         ("Rebuild the surface first (experimental)", "rebuild")],
+                        value="refinish", label="Method",
+                        info="Rebuilding can keep rounded features that turn angular when "
+                             "simplified. It needs Apple's Command Line Tools the first time.")
+                    finish_faces = gr.Number(preview.target_faces, label="Target faces",
+                                             precision=0, minimum=0)
+                    finish_texture = gr.Dropdown(TEXTURE_SIZES, value=preview.texture_size,
+                                                 label="Texture size", allow_custom_value=True)
+                    finish_simplify_first = gr.Checkbox(True, label="Simplify before cleanup")
+                    finish_fill_holes = gr.Checkbox(False, label="Fill holes")
+                    finish_repair = gr.Checkbox(True, label="Repair inside-out surfaces")
+                    finish_keep_largest = gr.Checkbox(False, label="Keep only the largest piece")
+                    project_back = gr.Slider(
+                        0, 1, value=0, step=0.05, label="Project back", visible=False,
+                        info="0 keeps the rebuilt shell; 1 pulls it onto the original surface.")
+                    finish = gr.Button("Refinish", variant="primary")
+            with gr.Column(scale=7, min_width=420):
+                run = gr.Dropdown([], label="Run")
+                status = gr.Markdown()
+                stages = gr.Markdown()
+                with gr.Row():
+                    stop_button = gr.Button("Stop this run", variant="stop", visible=False,
+                                            scale=0, min_width=160)
+                    download = gr.DownloadButton("Download GLB", visible=False, scale=0,
+                                                 min_width=160)
+                viewer = gr.Model3D(label="Result", height=460)
+                log = gr.Textbox(label="Log", lines=10, max_lines=10, autoscroll=False,
+                                 interactive=False, elem_id="run-log")
+                with gr.Accordion("Command", open=False):
+                    command = gr.Textbox(show_label=False, lines=3, max_lines=8,
+                                         interactive=False, buttons=["copy"])
+        timer = gr.Timer(2)
+
+        panel = [run, status, stages, log, command, viewer, download, stop_button, source,
+                 notice, seen]
+        quiet = dict(show_progress="hidden")
+
+        def redraw(listen):
+            return listen(refresh, [run, seen], panel, **quiet).then(
+                None, None, None, js=FOLLOW_LOG, **quiet)
+
+        redraw(blocks.load)
+        redraw(timer.tick)
+        redraw(run.input)
+        preset.input(apply_preset, preset,
+                     [mode, steps, target_faces, texture_size, fill_holes, repair_exterior,
+                      simplify_first, keep_largest, remove_background, quantize, max_tokens],
+                     **quiet)
+        new_seed.click(lambda: random.randrange(2**31), None, seed, **quiet)
+        redraw(generate.click(
+            start_generation,
+            [image, more_views, seed, mode, steps, target_faces, texture_size, fill_holes,
+             repair_exterior, simplify_first, keep_largest, remove_background, quantize,
+             max_tokens], run, **quiet,
+        ).success)
+        method.input(show_method, method,
+                     [finish_simplify_first, finish_fill_holes, finish_repair,
+                      finish_keep_largest, project_back], **quiet)
+        redraw(finish.click(
+            start_finishing,
+            [source, method, finish_faces, finish_texture, finish_fill_holes, finish_repair,
+             finish_simplify_first, finish_keep_largest, project_back], run, **quiet,
+        ).success)
+        redraw(stop_button.click(stop, run, None, **quiet).then)
+    return blocks
+
+
+def main():
+    parser = argparse.ArgumentParser(description="A local web interface for trellis2mlx.")
+    parser.add_argument("--runs-dir", type=Path, default=REPO / "runs",
+                        help="folder that holds one subfolder per run (default: runs/ beside app.py)")
+    parser.add_argument("--host", default="127.0.0.1",
+                        help="address to listen on (default: 127.0.0.1, this Mac only)")
+    parser.add_argument("--port", type=int,
+                        help="port to listen on (default: the first free port from 7860)")
+    parser.add_argument("--open", action="store_true", help="open the page in a browser")
+    parser.add_argument("--generate-script", type=Path, default=REPO / "generate.py",
+                        help="generator to launch, for development (default: generate.py)")
+    args = parser.parse_args()
+
+    try:
+        queue = webui.JobQueue(args.runs_dir, cwd=REPO)
+    except webui.RunsFolderBusy as error:
+        parser.exit(1, f"{error}\n")
+    atexit.register(queue.close)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    script = args.generate_script.resolve()
+    # Only the real generator needs the TRELLIS weights.
+    blocks = build_ui(queue, python=sys.executable, script=script,
+                      check_weights=script == (REPO / "generate.py").resolve())
+    system_fonts = dict(font=["ui-sans-serif", "system-ui", "sans-serif"],
+                        font_mono=["ui-monospace", "Menlo", "monospace"])
+    blocks.launch(server_name=args.host, server_port=args.port, inbrowser=args.open,
+                  allowed_paths=[str(queue.runs_dir)], footer_links=[],
+                  theme=gr.themes.Default(**system_fonts))
+
+
+if __name__ == "__main__":
+    main()

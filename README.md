@@ -77,6 +77,19 @@ python -m trellmlx.finishing checkpoints/preview-01 rebuilt.glb \
 
 Match the camera, triangle target and texture size. The preview displays both sides of a triangle. The rebuild exports an opaque, single-sided surface. For a fair geometry comparison, enable backface culling on both models in your viewer. Rebuilding can soften fine grooves or join surfaces that are close together. [Projection, requirements and limitations](docs/original-metal-remeshing.md).
 
+## Web interface
+
+The same pipeline can be driven from a page in your browser. After the install and downloads above:
+
+```bash
+uv pip install -e ".[ui]"
+python app.py
+```
+
+Open the address it prints, normally `http://127.0.0.1:7860`. Add an image, choose **Preview** (the eight-step command above) or **Detailed** (the 768 recipe below), and press **Generate**. The page shows which stage a run has reached, its log, the finished model in a 3D viewer and a download button. The **Refinish** tab changes the face count or texture size of a finished run, or rebuilds its surface, without running the models again. If model weights are missing, the page names the download command for each.
+
+Runs go one at a time, each as its own process: memory is returned when a run ends, and **Stop** ends one straight away. Every run keeps its image, exact command, log, checkpoints and GLB in `runs/<time>-<name>/`, so anything started in the page can be repeated or continued from a terminal. `python app.py --help` lists the options. The page is served to this Mac only. `--host 0.0.0.0` makes it reachable by anyone on your network, with no password.
+
 ## More detail, then cheaper iteration
 
 For a detailed 768 cascade with 4K texture maps:
