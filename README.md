@@ -38,11 +38,23 @@ cd trellis2mlx
 uv venv .venv --python python3.11
 source .venv/bin/activate
 uv pip install -e .
+```
 
-# Authenticate after obtaining access to the gated DINOv3 weights:
-# https://huggingface.co/facebook/dinov3-vitl16-pretrain-lvd1689m
-hf auth login
+The model weights are about 14 GB more. One of the models, DINOv3, is gated: [request access](https://huggingface.co/facebook/dinov3-vitl16-pretrain-lvd1689m), then log in with `hf auth login`. The page downloads the weights for you; from the command line, [download them first](#from-the-command-line).
 
+### In your browser
+
+```bash
+python app.py
+```
+
+Open the address it prints, normally `http://127.0.0.1:7860`. The first time, press **Download missing weights** and let it finish. Then add an image or pick the example shoe, choose **Preview** or **Detailed**, and press **Generate**. [More about the page](#web-interface).
+
+### From the command line
+
+Download the weights, unless the page already has:
+
+```bash
 hf download microsoft/TRELLIS.2-4B \
   ckpts/ss_flow_img_dit_1_3B_64_bf16.safetensors \
   ckpts/slat_flow_img2shape_dit_1_3B_512_bf16.safetensors \
@@ -54,17 +66,7 @@ hf download microsoft/TRELLIS-image-large ckpts/ss_dec_conv3d_16l8_fp16.safetens
 hf download facebook/dinov3-vitl16-pretrain-lvd1689m
 ```
 
-The three downloads come to about 14 GB. They name the files the generator loads, which is about 7 GB less than the whole repositories. The first run that removes an image's background fetches one more model by itself, about 176 MB.
-
-### In your browser
-
-```bash
-python app.py
-```
-
-Open the address it prints, normally `http://127.0.0.1:7860`. Add an image or pick the example shoe, choose **Preview** or **Detailed**, and press **Generate**. If model weights are missing, the page says which and has a button that downloads them, so you can skip the `hf download` commands above. Access to DINOv3 and `hf auth login` stay steps you do yourself. [More about the page](#web-interface).
-
-### From the command line
+These name the files the generator loads, which is about 7 GB less than the whole repositories. The first run that removes an image's background fetches one more model by itself, about 176 MB.
 
 Start with a single-object image and an eight-step preview:
 
@@ -101,7 +103,7 @@ Match the camera, triangle target and texture size. The preview displays both si
 
 Runs go one at a time, each as its own process: memory is returned when a run ends, and **Stop** ends one straight away. Every run keeps its image, exact command, log, checkpoints and GLB in `runs/<time>-<name>/`, so anything started in the page can be repeated or continued from a terminal. If the app is closed with Ctrl-C, the run in progress stops with it. If the app is killed outright, that run carries on by itself and keeps the runs folder; the app will not start there again until it ends.
 
-**Download missing weights** runs the `hf download` commands above for whatever is not there yet, one run per repository, in the same queue and with the same log and **Stop**. It uses the login `hf` already has; the page never asks for a token. Without access to DINOv3 that one download fails and the other weights still arrive: request access, run `hf auth login`, and press the button again. Generating becomes possible as soon as the files are there, with no reload.
+**Download missing weights** runs the `hf download` commands above for whatever is not there yet, one run per repository, in the same queue and with the same log. The page moves on to the next as each finishes, and **Stop downloading** ends them all. Pressing the button again fetches what is still missing. It uses the login `hf` already has; the page never asks for a token. Without access to DINOv3 that one download fails and the other weights still arrive: request access, run `hf auth login`, and press the button again. Generating becomes possible as soon as the files are there, with no reload.
 
 `python app.py --help` lists the options. The page is served to this Mac only and is never given a public share link. `--host 0.0.0.0` makes it reachable by anyone on your network, with no password: they can start runs, read everything in the runs folder and point **Refinish** at folders on this Mac.
 

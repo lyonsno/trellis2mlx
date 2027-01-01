@@ -1350,6 +1350,7 @@ class _DownloadPage:
         blocks = app.build_ui(self.queue, python=sys.executable, script=FAKE, hf=hf)
         self.refresh = _callback(blocks, "refresh")
         self.press = _callback(blocks, "start_download")
+        self.stop = _callback(blocks, "stop")
         self.generate = _callback(blocks, "start_generation")
 
     def drawn(self, selected=None):
@@ -1358,6 +1359,11 @@ class _DownloadPage:
         found = self.refresh(selected, {})
         return {"status": found[1], "log": found[3], "stop": found[7], "notice": found[9],
                 "button": found[11]}
+
+    def tick(self, selected, seen):
+        """One redraw as the browser makes it: what is selected now, its status, and seen."""
+        found = self.refresh(selected, seen)
+        return found[0].get("value", selected), found[1], found[10]
 
     def downloads(self):
         """Download runs, in the order they were queued."""
@@ -1424,6 +1430,8 @@ def test_without_a_login_the_open_weights_arrive_and_the_page_explains_the_rest(
 
     assert settled == {**dict.fromkeys(OPEN_WEIGHTS, "succeeded"), DINOV3: "failed"}
     assert "Access denied" in drawn["status"] and "requires approval" in drawn["status"]
+    assert "Downloading bytes" not in drawn["status"]  # hf's bars would bury the reason
+    assert "Downloading bytes" in drawn["log"]
     notice = drawn["notice"]["value"]
     assert f"https://huggingface.co/{DINOV3}" in notice and "hf auth login" in notice
     assert not any(repo in notice for repo in OPEN_WEIGHTS)
@@ -1451,15 +1459,69 @@ def test_a_download_shows_its_progress_and_can_be_stopped_and_started_again(down
     _until(lambda: "10.5MB" in page.drawn(first["id"])["log"])
     drawn = page.drawn(first["id"])
     pid = page.downloads()[0]["pid"]
-    for run in reversed(page.downloads()):
-        assert page.queue.cancel(run["id"])
+    page.stop(first["id"])
     settled = page.settle()
 
     # The log is further down the page, so its newest line is beside the status.
     assert drawn["stop"]["visible"] and "Running" in drawn["status"]
     assert "Downloading bytes: 10.5MB" in drawn["status"]
+    # One press started all three, so one Stop ends them and none starts after it.
     assert set(settled.values()) == {"cancelled"} and not _alive(pid)
+    assert [call[1] for call in page.calls()] == OPEN_WEIGHTS[:1]
     assert page.drawn()["button"]["interactive"]
+
+
+def test_stopping_a_download_leaves_a_queued_generation_alone(download_page):
+    page = download_page(FAKE_HF_DELAY="30")
+    page.press()
+    waiting = webui.create_generate_run(page.runs, webui.PRESETS["preview"], [page.image],
+                                        python=sys.executable, script=FAKE)
+    page.queue.submit(waiting)
+    page.stop(page.downloads()[0]["id"])
+
+    assert set(page.settle().values()) == {"cancelled"}
+    assert _status(page.runs, page.queue, waiting["id"])[0] == "succeeded"
+
+
+def test_the_page_follows_the_downloads_one_press_started(download_page):
+    page = download_page(FAKE_HF_DELAY="1")
+    selected, seen, shown = page.press()["value"], {}, []
+    while True:
+        over = page.queue.live() == frozenset()
+        selected, status, seen = page.tick(selected, seen)
+        if selected not in shown:
+            shown.append(selected)
+        if over:
+            break
+        time.sleep(0.05)
+    by_hand = page.tick(shown[0], seen)[0]
+
+    assert shown == [run["id"] for run in page.downloads()]
+    assert "Access denied" in status
+    # A finished download picked from the list stays picked.
+    assert by_hand == shown[0]
+
+
+def test_a_refusal_between_two_redraws_is_still_shown(download_page):
+    # DINOv3 is refused within the two seconds between redraws.
+    page = download_page(FAKE_HF_DELAY="0.5")
+    selected, _, seen = page.tick(page.press()["value"], {})
+    page.settle()
+    now, status, _ = page.tick(selected, seen)
+
+    assert selected == page.downloads()[0]["id"] and now == page.downloads()[-1]["id"]
+    assert "Access denied" in status
+
+
+def test_a_download_shows_progress_when_an_ai_agent_started_the_page(download_page):
+    # hf hides its bars from agents, but it is a person who watches the page.
+    page = download_page(FAKE_HF_DELAY="30", AI_AGENT="an-agent")
+    page.press()
+    first = page.downloads()[0]["id"]
+    _until(lambda: page.trace.is_file())
+    time.sleep(0.5)
+
+    assert "10.5MB" in page.drawn(first)["status"]
 
 
 def test_a_download_leaves_no_token_in_the_runs_folder(download_page):

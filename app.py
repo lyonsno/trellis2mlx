@@ -151,6 +151,16 @@ def build_ui(queue, *, python, script, hf="hf", check_weights=True):
         choices = run_choices(runs.values(), live)
         if selected not in runs:
             selected = next(iter(runs), None)
+        if selected in seen.get("downloads", ()):
+            # One press queues a run per repository. When the one on show has
+            # finished, show the one that is running now, or else the one that failed.
+            states = {webui.run_status(runs[run_id], runs_dir / run_id, live)[0]: run_id
+                      for run_id in (*seen["downloads"], selected) if run_id in runs}
+            if states.get("succeeded") == selected:
+                selected = next((states[state] for state in ("running", "queued", "failed")
+                                 if state in states), selected)
+        seen["downloads"] = [run["id"] for run in runs.values()
+                             if run["kind"] == "download" and run["id"] in live]
         run_update = gr.skip()
         if (choices, selected) != seen.get("runs"):
             seen["runs"] = (choices, selected)
@@ -177,6 +187,7 @@ def build_ui(queue, *, python, script, hf="hf", check_weights=True):
             seen["notice"] = notice
             notice_update = gr.update(value=notice, visible=bool(notice))
 
+        stop_label = "Stop this run"
         if selected is None:
             result = (None, "none")
             panel = ("No runs yet. Add an image and press **Generate**.", "", "", "")
@@ -210,10 +221,15 @@ def build_ui(queue, *, python, script, hf="hf", check_weights=True):
                     detail = f"~~~~text\n{newest}\n~~~~" if newest else ""
             elif status in ("failed", "interrupted"):
                 # The full log is further down the page; its end is usually the reason.
-                last = "\n".join(webui.read_log(run_dir, LOG_TAIL_BYTES).splitlines()[-FAILURE_LINES:])
+                lines = webui.read_log(run_dir, LOG_TAIL_BYTES).splitlines()
+                # hf redraws its progress bars around the one line that says what went wrong.
+                errors = [line for line in lines
+                          if manifest["kind"] == "download" and line.startswith("Error:")]
+                last = "\n".join(errors or lines[-FAILURE_LINES:])
                 detail += f" Folder: `{run_dir}`"
                 if last.strip():
-                    detail += f"\n\nThe log ends with:\n\n~~~~text\n{last}\n~~~~"
+                    detail += (f"\n\nThe log {'says' if errors else 'ends with'}:"
+                               f"\n\n~~~~text\n{last}\n~~~~")
             progress = webui.stage_progress(manifest, run_dir)
             current = next((i for i, (_, done) in enumerate(progress) if not done), None)
             steps = " → ".join(
@@ -228,6 +244,8 @@ def build_ui(queue, *, python, script, hf="hf", check_weights=True):
                      shlex.join(manifest.get("command", [])))
             result = (str(glb), model.st_mtime_ns) if model else (selected, status)
             stoppable = status in ("queued", "running")
+            if manifest["kind"] == "download":
+                stop_label = "Stop downloading"
 
         # Sending the GLB again on every tick would make the viewer reload it.
         viewer_update = download_update = gr.skip()
@@ -237,7 +255,8 @@ def build_ui(queue, *, python, script, hf="hf", check_weights=True):
             viewer_update = path
             download_update = gr.update(value=path, visible=path is not None)
         return (run_update, *panel, viewer_update, download_update,
-                gr.update(visible=stoppable), source_update, notice_update, seen, fetch_update)
+                gr.update(visible=stoppable, value=stop_label), source_update, notice_update,
+                seen, fetch_update)
 
     def apply_preset(name):
         settings = webui.PRESETS[name]
@@ -341,8 +360,18 @@ def build_ui(queue, *, python, script, hf="hf", check_weights=True):
                 recipe.fill_holes, recipe.repair_exterior, recipe.keep_largest, note)
 
     def stop(selected):
-        if selected and queue.cancel(selected):
-            gr.Info("Stopping the run.", duration=4)
+        """Stop the selected run. For a download, stop the others with it."""
+        downloads = [run for run in queue.runs()
+                     if run["kind"] == "download" and run["status"] in ("queued", "running")]
+        if selected in [run["id"] for run in downloads]:
+            # The running one goes last, so that no waiting one starts in its place.
+            downloads.sort(key=lambda run: run["status"] == "running")
+            stopped = [queue.cancel(run["id"]) for run in downloads]
+        else:
+            stopped = [queue.cancel(selected)] if selected else []
+        if any(stopped):
+            gr.Info("Stopping the downloads." if downloads and len(stopped) > 1
+                    else "Stopping the run.", duration=4)
         else:
             gr.Warning("That run is not running.", duration=4)
 

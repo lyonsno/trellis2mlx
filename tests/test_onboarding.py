@@ -17,6 +17,14 @@ def test_readme_uses_current_huggingface_cli():
     assert "hf download facebook/dinov3-vitl16-pretrain-lvd1689m" in text
 
 
+def test_the_readme_offers_the_page_before_the_download_commands():
+    text = Path("README.md").read_text()
+
+    # The page downloads the weights itself, so its reader should not meet
+    # a block of download commands on the way to it.
+    assert text.index("python app.py") < text.index("hf download ")
+
+
 def test_the_web_page_needs_no_extra_install():
     import tomllib
 

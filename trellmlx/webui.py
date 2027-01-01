@@ -709,8 +709,9 @@ class JobQueue:
             env = self._env
             if job["kind"] == "download":
                 # Writing to a file, hf otherwise counts finished files and not
-                # bytes, and a 2.6 GB file looks stuck until it is done.
-                env = {**env, "TQDM_POSITION": "-1"}
+                # bytes, and a 2.6 GB file looks stuck until it is done. It also
+                # hides its progress when an AI agent started the page.
+                env = {"HF_HUB_DISABLE_PROGRESS_BARS": "0", **env, "TQDM_POSITION": "-1"}
             log = open(run_dir / LOG_NAME, "ab")
             process = subprocess.Popen(
                 job["command"], cwd=self._cwd, env=env, stdout=log,
