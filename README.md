@@ -90,7 +90,7 @@ Match the camera, triangle target and texture size. The preview displays both si
 
 ## Web interface
 
-`python app.py` ([install and start](#in-your-browser)) drives the same commands this README describes. **Preview** is the eight-step command above and **Detailed** is the 768 recipe below; **Settings** holds the other controls. The page shows which stage a run has reached, its log, the finished model in a 3D viewer and a download button. The **Refinish** tab changes the face count or texture size of a finished run, or rebuilds its surface, without running the models again.
+`python app.py` ([install and start](#in-your-browser)) drives the same commands this README describes. **Preview** is the eight-step command above and **Detailed** is the 768 recipe below; **Settings** holds the other controls. The page shows which stage a run has reached, its log, the finished model in a 3D viewer and a download button. The **Refinish** tab changes the face count or texture size of a finished run, or rebuilds its surface, without running the models again. It starts from the settings that run was made with, so two finishes of one run differ only in what you change. A finished model's own face count is shown beside the target it was given; the two often differ.
 
 Runs go one at a time, each as its own process: memory is returned when a run ends, and **Stop** ends one straight away. Every run keeps its image, exact command, log, checkpoints and GLB in `runs/<time>-<name>/`, so anything started in the page can be repeated or continued from a terminal. If the app is closed with Ctrl-C, the run in progress stops with it. If the app is killed outright, that run carries on by itself and keeps the runs folder; the app will not start there again until it ends.
 

@@ -36,6 +36,11 @@ FOLLOW_LOG = """() => {
   }
   if (box.dataset.follow === 'yes') box.scrollTop = box.scrollHeight;
 }"""
+# On a short window the button that queues a run sits below the run's status.
+SHOW_RUN = """() => {
+  const run = document.getElementById('run-picked');
+  if (run) run.scrollIntoView({behavior: 'smooth', block: 'nearest'});
+}"""
 
 MODES = [("512, single pass", "512"), ("768 cascade", "768"), ("1024 cascade", "1024")]
 TEXTURE_SIZES = [512, 1024, 2048, 4096]
@@ -64,6 +69,15 @@ def _mode(settings):
 
 def _size(count):
     return f"{count / 1e6:.1f} MB" if count >= 1e6 else f"{max(1, round(count / 1e3))} KB"
+
+
+def _faces(delivered, asked):
+    """The faces a model has, beside the faces its run asked for. They often differ."""
+    if delivered is None:
+        return ""
+    if asked is None:
+        return f"{delivered:,} faces"
+    return f"{delivered:,} faces ({f'target {asked:,}' if asked else 'no target'})"
 
 
 def _duration(manifest, running):
@@ -158,7 +172,9 @@ def build_ui(queue, *, python, script, check_weights=True):
             if took and status != "queued":
                 heading += f" · {took}"
             if status == "succeeded" and model:
-                detail = f"{_size(model.st_size)} · `{glb}`"
+                faces = _faces(webui.glb_faces(glb), webui.requested_faces(manifest))
+                detail = " · ".join(part for part in (_size(model.st_size), faces, f"`{glb}`")
+                                    if part)
             elif status == "running":
                 detail = ""
             elif status in ("failed", "interrupted"):
@@ -213,8 +229,7 @@ def build_ui(queue, *, python, script, check_weights=True):
                     "start. A 512 run can; the notice at the top of the page lists the "
                     "download command.")
             settings = webui.GenerateSettings(
-                seed=_whole("Seed", seed), cascade=mode != "512",
-                resolution=int(mode) if mode != "512" else webui.GenerateSettings.resolution,
+                seed=_whole("Seed", seed), cascade=mode != "512", resolution=int(mode),
                 steps=_whole("Steps", steps), target_faces=_whole("Target faces", target_faces),
                 texture_size=_whole("Texture size", texture_size), fill_holes=bool(fill_holes),
                 repair_exterior=bool(repair_exterior), simplify_first=bool(simplify_first),
@@ -224,7 +239,7 @@ def build_ui(queue, *, python, script, check_weights=True):
                            if webui.replace(known, seed=settings.seed) == settings), None)
             run = webui.create_generate_run(runs_dir, settings, [image, *(more_views or [])],
                                             python=python, script=script, preset=preset)
-            queue.submit(run["id"])
+            queue.submit(run)
         except ValueError as error:
             raise gr.Error(str(error), print_exception=False) from None
         gr.Info(f"Queued {run['id']}.", duration=4)
@@ -247,11 +262,38 @@ def build_ui(queue, *, python, script, check_weights=True):
                                                    bool(repair_exterior), bool(simplify_first),
                                                    bool(keep_largest)),
                     source, python=python, script=script)
-            queue.submit(run["id"])
+            queue.submit(run)
         except ValueError as error:
             raise gr.Error(str(error), print_exception=False) from None
         gr.Info(f"Queued {run['id']}.", duration=4)
         return gr.update(choices=run_choices(queue.runs(), queue.live()), value=run["id"])
+
+    def pick_source(source):
+        """Start the form from the settings the chosen saved run was made with.
+
+        Comparing two finishes of one run means changing one thing, so the
+        face count, map size and cleanup follow the run and not the form's
+        defaults. They change only here: editing a field or switching method
+        leaves the rest alone.
+        """
+        if not source:
+            return (*[gr.skip()] * 6, "")
+        recipe = webui.finish_recipe(source)
+        if recipe is None:
+            recipe = webui.FinishSettings()
+            note = ("No settings are recorded for this folder, so the values below are "
+                    "the defaults.")
+        else:
+            run_dir = Path(source).parent
+            target = (f"target {recipe.target_faces:,} faces" if recipe.target_faces
+                      else "no face target")
+            note = (f"The values below are the ones `{run_dir.name}` was made with: {target}, "
+                    f"{recipe.texture_size} px maps.")
+            delivered = webui.glb_faces(run_dir / webui.OUTPUT_NAME)
+            if delivered is not None:
+                note += f" Its model has {delivered:,} faces."
+        return (recipe.target_faces, recipe.texture_size, recipe.simplify_first,
+                recipe.fill_holes, recipe.repair_exterior, recipe.keep_largest, note)
 
     def stop(selected):
         if selected and queue.cancel(selected):
@@ -318,29 +360,37 @@ def build_ui(queue, *, python, script, check_weights=True):
                 with gr.Tab("Refinish"):
                     gr.Markdown("Change the face count or texture size of a run that already "
                                 "generated, without running the models again.")
-                    source = gr.Dropdown(source_choices(), label="Saved run", allow_custom_value=True,
+                    # Nothing is picked for the reader: Gradio's default, the first
+                    # run, would sit beside the form's defaults and not its own settings.
+                    source = gr.Dropdown(source_choices(), value=None, label="Saved run",
+                                         allow_custom_value=True,
                                          info="Or paste the path of a checkpoint folder made "
                                               "with --save-checkpoints.")
+                    finish_note = gr.Markdown()
                     method = gr.Radio(
                         [("Simplify and bake again", "refinish"),
                          ("Rebuild the surface first (experimental)", "rebuild")],
                         value="refinish", label="Method",
                         info="Rebuilding can keep rounded features that turn angular when "
                              "simplified. It needs Apple's Command Line Tools the first time.")
-                    finish_faces = gr.Number(preview.target_faces, label="Target faces",
+                    finishing = webui.FinishSettings()
+                    finish_faces = gr.Number(finishing.target_faces, label="Target faces",
                                              precision=0, minimum=0)
-                    finish_texture = gr.Dropdown(TEXTURE_SIZES, value=preview.texture_size,
+                    finish_texture = gr.Dropdown(TEXTURE_SIZES, value=finishing.texture_size,
                                                  label="Texture size", allow_custom_value=True)
-                    finish_simplify_first = gr.Checkbox(True, label="Simplify before cleanup")
-                    finish_fill_holes = gr.Checkbox(False, label="Fill holes")
-                    finish_repair = gr.Checkbox(True, label="Repair inside-out surfaces")
-                    finish_keep_largest = gr.Checkbox(False, label="Keep only the largest piece")
+                    finish_simplify_first = gr.Checkbox(finishing.simplify_first,
+                                                        label="Simplify before cleanup")
+                    finish_fill_holes = gr.Checkbox(finishing.fill_holes, label="Fill holes")
+                    finish_repair = gr.Checkbox(finishing.repair_exterior,
+                                                label="Repair inside-out surfaces")
+                    finish_keep_largest = gr.Checkbox(finishing.keep_largest,
+                                                      label="Keep only the largest piece")
                     project_back = gr.Slider(
                         0, 1, value=0, step=0.05, label="Project back", visible=False,
                         info="0 keeps the rebuilt shell; 1 pulls it onto the original surface.")
                     finish = gr.Button("Refinish", variant="primary")
             with gr.Column(scale=7, min_width=420):
-                run = gr.Dropdown([], label="Run")
+                run = gr.Dropdown([], label="Run", elem_id="run-picked")
                 status = gr.Markdown()
                 stages = gr.Markdown()
                 with gr.Row():
@@ -372,20 +422,26 @@ def build_ui(queue, *, python, script, check_weights=True):
                       simplify_first, keep_largest, remove_background, quantize],
                      **quiet)
         new_seed.click(lambda: random.randrange(2**31), None, seed, **quiet)
-        redraw(generate.click(
+
+        def queued(click):
+            """Redraw for a run that was just queued, and bring its status into view."""
+            redraw(click.success).then(None, None, None, js=SHOW_RUN, **quiet)
+
+        queued(generate.click(
             start_generation,
             [image, more_views, seed, mode, steps, target_faces, texture_size, fill_holes,
              repair_exterior, simplify_first, keep_largest, remove_background, quantize],
-            run, **quiet,
-        ).success)
+            run, **quiet))
+        source.input(pick_source, source,
+                     [finish_faces, finish_texture, finish_simplify_first, finish_fill_holes,
+                      finish_repair, finish_keep_largest, finish_note], **quiet)
         method.input(show_method, method,
                      [finish_simplify_first, finish_fill_holes, finish_repair,
                       finish_keep_largest, project_back], **quiet)
-        redraw(finish.click(
+        queued(finish.click(
             start_finishing,
             [source, method, finish_faces, finish_texture, finish_fill_holes, finish_repair,
-             finish_simplify_first, finish_keep_largest, project_back], run, **quiet,
-        ).success)
+             finish_simplify_first, finish_keep_largest, project_back], run, **quiet))
         redraw(stop_button.click(stop, run, None, **quiet).then)
     return blocks
 

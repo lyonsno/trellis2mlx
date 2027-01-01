@@ -21,18 +21,19 @@ import struct
 import subprocess
 import threading
 import time
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Collection, Mapping, Sequence
+from typing import Collection, Iterable, Mapping, Sequence
 
 __all__ = [
     "FinishSettings", "GenerateSettings", "JobQueue", "MissingWeights", "PRESETS",
     "RUN_SCHEMA", "RebuildSettings", "RunsFolderBusy", "can_refinish",
-    "create_generate_run", "create_rebuild_run", "create_refinish_run",
-    "generate_command", "glb_problem", "list_runs", "memory_gib", "read_log",
+    "create_generate_run", "create_rebuild_run", "create_refinish_run", "finish_recipe",
+    "generate_command", "glb_faces", "glb_problem", "list_runs", "memory_gib", "read_log",
     "read_manifest", "rebuild_command", "refinish_command", "refinish_sources",
-    "replace", "run_status", "stage_progress", "unsaved_warning", "weights_report",
+    "replace", "requested_faces", "run_status", "stage_progress", "unsaved_warning",
+    "weights_report",
 ]
 
 RUN_SCHEMA = "trellis2mlx.ui_run.v1"
@@ -41,14 +42,19 @@ CHECKPOINTS_NAME = "checkpoints"
 LOG_NAME = "log.txt"
 KINDS = ("generate", "refinish", "rebuild")
 RECORDED_STATES = ("queued", "running", "finished", "cancelled", "interrupted")
+SINGLE_PASS = 512  # the resolution generate.py --no-cascade runs at
 
 
 @dataclass(frozen=True)
 class GenerateSettings:
-    """A fresh generation. The defaults are the README's eight-step preview."""
+    """A fresh generation. The defaults are the README's eight-step preview.
+
+    ``resolution`` is 512 for a single pass and the cascade's target otherwise,
+    so a run's record says what ran.
+    """
     seed: int = 42
     cascade: bool = False
-    resolution: int = 768
+    resolution: int = SINGLE_PASS
     steps: int = 8
     target_faces: int = 100_000
     texture_size: int = 512
@@ -134,6 +140,9 @@ def generate_command(settings: GenerateSettings, images: Sequence, *, output, ch
     _whole("Seed", settings.seed, 0)
     _whole("Steps", settings.steps, 1)
     _whole("Resolution", settings.resolution, 1)
+    if not settings.cascade and settings.resolution != SINGLE_PASS:
+        raise ValueError(f"A single pass runs at {SINGLE_PASS}, not {settings.resolution}; "
+                         "a higher resolution needs a cascade.")
     if settings.quantize not in (0, 4, 8):
         raise ValueError(f"Quantization must be 0, 4 or 8, not {settings.quantize!r}")
     # --max-tokens is left at generate.py's default. Its 768 cascade keeps
@@ -264,17 +273,32 @@ def _well_formed(manifest: Mapping, folder: str) -> bool:
     )
 
 
-def _finishing_command(manifest: Mapping, run_dir: Path) -> list[str]:
-    """The command this module builds from a finishing run's own settings and saved run."""
-    command, settings = manifest["command"], manifest.get("settings")
-    if not isinstance(settings, dict):
-        raise ValueError("its settings were not recorded.")
-    if manifest["kind"] == "rebuild":
-        return rebuild_command(RebuildSettings(**settings), manifest["source"],
-                               output=run_dir / OUTPUT_NAME, python=command[0])
-    return refinish_command(FinishSettings(**settings), manifest["source"],
-                            output=run_dir / OUTPUT_NAME, checkpoints=run_dir / CHECKPOINTS_NAME,
-                            python=command[0], script=command[1] if len(command) > 1 else "")
+def requested_faces(manifest: Mapping) -> int | None:
+    """The face count a run was asked for, when its record holds one."""
+    settings = manifest.get("settings")
+    faces = settings.get("target_faces") if isinstance(settings, dict) else None
+    return faces if _whole_number(faces) and faces >= 0 else None
+
+
+def finish_recipe(checkpoints) -> FinishSettings | None:
+    """The finishing settings recorded for the run these checkpoints belong to.
+
+    None for a folder that is not a run's own checkpoints (one made in a
+    terminal with ``--save-checkpoints``, say), and for a run whose record
+    holds nothing usable.
+    """
+    folder = Path(checkpoints)
+    manifest = read_manifest(folder.parent) if folder.name == CHECKPOINTS_NAME else None
+    settings = manifest.get("settings") if manifest else None
+    try:
+        recipe = FinishSettings(**{field.name: settings[field.name]
+                                   for field in fields(FinishSettings)})
+        _finish_flags(recipe)
+    except (KeyError, TypeError, ValueError):
+        return None
+    switches = (recipe.fill_holes, recipe.repair_exterior, recipe.simplify_first,
+                recipe.keep_largest)
+    return recipe if all(isinstance(switch, bool) for switch in switches) else None
 
 
 def _create_run(run_dir: Path, kind: str, settings, command: list[str], **extra) -> dict:
@@ -330,14 +354,17 @@ def create_rebuild_run(runs_dir, settings: RebuildSettings, source, *, python) -
     return _create_run(run_dir, "rebuild", settings, command, preset=None, source=str(source))
 
 
+def _newest_first(runs: Iterable[dict]) -> list[dict]:
+    return sorted(runs, key=lambda run: (run.get("created_ns", 0), run["id"]), reverse=True)
+
+
 def list_runs(runs_dir) -> list[dict]:
     """Every run in the folder, newest first."""
     root = Path(runs_dir)
     if not root.is_dir():
         return []
-    runs = [manifest for path in root.iterdir() if path.is_dir()
-            and (manifest := read_manifest(path)) is not None]
-    return sorted(runs, key=lambda run: (run.get("created_ns", 0), run["id"]), reverse=True)
+    return _newest_first(manifest for path in root.iterdir() if path.is_dir()
+                         and (manifest := read_manifest(path)) is not None)
 
 
 def refinish_sources(runs_dir) -> list[dict]:
@@ -365,42 +392,64 @@ def read_log(run_dir, tail_bytes: int | None = None) -> str:
 
 def glb_problem(path) -> str | None:
     """Why ``path`` is not a model the page can show, or None when it is one."""
+    return _glb(path)[0]
+
+
+def glb_faces(path) -> int | None:
+    """How many triangles the model at ``path`` has; None when it is not a model."""
+    problem, faces = _glb(path)
+    return None if problem else faces
+
+
+def _glb(path) -> tuple[str | None, int]:
     path = Path(path)
     try:
         if not path.is_file():
-            return "it wrote no GLB"
+            return "it wrote no GLB", 0
         stat = path.stat()
         # The change time is in the key so a file whose permissions change is judged again.
-        return _glb_problem(str(path), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        return _read_glb(str(path), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
     except OSError as error:
-        return f"the GLB cannot be read ({error.strerror or error})"
+        return f"the GLB cannot be read ({error.strerror or error})", 0
 
 
 @functools.lru_cache(maxsize=4096)  # the page asks about every run every two seconds
-def _glb_problem(path: str, size: int, modified: int, changed: int) -> str | None:
+def _read_glb(path: str, size: int, modified: int, changed: int) -> tuple[str | None, int]:
+    """What is wrong with the GLB, if anything, and the triangles its scene draws."""
     if size == 0:
-        return "the GLB is empty"
+        return "the GLB is empty", 0
     with open(path, "rb") as glb:
         header = glb.read(12)
     if len(header) < 12 or header[:4] != b"glTF":
-        return "the output is not a GLB"
+        return "the output is not a GLB", 0
     declared = struct.unpack("<I", header[8:12])[0]
     if declared != size:
-        return f"the GLB is incomplete ({size:,} of {declared:,} bytes)"
-    # The judge is the library generate.py exports with. If it cannot read the
-    # geometry back, or finds no triangle, there is no model to show. Textures
-    # are not decoded: a 58 MB GLB with 4K maps took about 10 ms.
+        return f"the GLB is incomplete ({size:,} of {declared:,} bytes)", 0
+    # The judge is the library generate.py exports with. There is a model to
+    # show when it reads the geometry back and the scene draws at least one
+    # triangle whose corners are all vertices the file holds. Textures are
+    # not decoded: a 58 MB GLB with 4K maps took about 10 ms.
     import trimesh
 
     try:
         loaded = trimesh.load(path, process=False, skip_materials=True)
-        parts = loaded.geometry.values() if isinstance(loaded, trimesh.Scene) else [loaded]
-        triangles = sum(len(getattr(part, "faces", ())) for part in parts)
+        if isinstance(loaded, trimesh.Scene):
+            # Only what a node of the scene uses is drawn.
+            parts = [loaded.geometry[name] for name, nodes in loaded.graph.geometry_nodes.items()
+                     if nodes and name in loaded.geometry]
+        else:
+            parts = [loaded]
+        triangles = 0
+        for part in parts:
+            faces = getattr(part, "faces", ())
+            if len(faces) and not 0 <= faces.min() <= faces.max() < len(part.vertices):
+                return "the GLB has triangles that point past its vertices", 0
+            triangles += len(faces)
     except OSError:
         raise
     except Exception as error:  # whatever the loader raises on a scene it cannot read
-        return f"the GLB cannot be loaded ({type(error).__name__}: {error})"
-    return None if triangles else "the GLB holds no triangles"
+        return f"the GLB cannot be loaded ({type(error).__name__}: {error})", 0
+    return (None, triangles) if triangles else ("the GLB holds no triangles", 0)
 
 
 def _exit_detail(code) -> str:
@@ -494,6 +543,13 @@ class JobQueue:
     memory. The queue holds a lock on its runs folder and every generator it
     starts shares that lock, so the folder stays taken until both the app and
     its generator are gone, even when the app is killed mid-run.
+
+    The queue keeps the manifest of every run it is given. It launches the
+    command in that copy, shows the run from that copy, and writes the run's
+    ``run.json`` from it without reading the file back, until the run has
+    ended and its ending is saved. ``run.json`` is the record of a run, never
+    its instructions: nothing done to the file while the queue holds the run
+    changes what is launched.
     """
 
     def __init__(self, runs_dir, *, cwd, env: Mapping[str, str] | None = None,
@@ -510,11 +566,12 @@ class JobQueue:
         self._env = {**os.environ, "PYTHONUNBUFFERED": "1", **(env or {})}
         self._kill_after = kill_after
         self._changed = threading.Condition()
+        self._jobs: dict[str, dict] = {}    # runs the queue answers for, as run.json should read
+        self._unsaved: dict[str, str] = {}  # those whose run.json is behind, and why
         self._pending: collections.deque[str] = collections.deque()
         self._current: str | None = None
         self._process: subprocess.Popen | None = None
         self._cancelling: set[str] = set()
-        self._unsaved: dict[str, dict] = {}
         self._closed = False
         self._worker = threading.Thread(target=self._work, name="trellis2mlx-jobs", daemon=True)
         self._worker.start()
@@ -526,21 +583,33 @@ class JobQueue:
             return frozenset((*self._pending, *current))
 
     def runs(self) -> list[dict]:
-        """Every run in the folder, newest first, with any state not yet saved to it."""
+        """Every run, newest first: the queue's own from its copies, the rest from the folder."""
         with self._changed:
             self._save()  # the page asks every two seconds, so this is the retry
-            unsaved = dict(self._unsaved)
-        return [{**run, **unsaved.get(run["id"], {})} for run in list_runs(self.runs_dir)]
+            mine = {run_id: {**job, "unsaved": self._unsaved[run_id]}
+                    if self._unsaved.get(run_id) else dict(job)
+                    for run_id, job in self._jobs.items()}
+        return _newest_first({**{run["id"]: run for run in list_runs(self.runs_dir)},
+                              **mine}.values())
 
-    def submit(self, run_id: str) -> None:
-        manifest = read_manifest(self.runs_dir / run_id)
-        if manifest is None or manifest.get("status") != "queued":
-            raise ValueError(f"{run_id} is not a queued run in {self.runs_dir}")
+    def submit(self, run: Mapping) -> None:
+        """Queue the run whose manifest a ``create_*_run`` call just returned."""
+        try:
+            job = json.loads(json.dumps(run))  # the queue's own copy, as it will be written
+        except (TypeError, ValueError):
+            job = None
+        run_id = job.get("id") if isinstance(job, dict) else None
+        if not (isinstance(run_id, str) and run_id not in ("", "..")
+                and Path(run_id).name == run_id and job.get("schema") == RUN_SCHEMA
+                and _well_formed(job, run_id) and job["status"] == "queued"
+                and (self.runs_dir / run_id).is_dir()):
+            raise ValueError(f"{run_id or 'That'} is not a queued run in {self.runs_dir}")
         with self._changed:
             if self._closed:
                 raise RuntimeError("The job queue is closed.")
-            if run_id in self._pending or run_id == self._current:
+            if run_id in self._jobs:
                 raise ValueError(f"{run_id} is already queued")
+            self._jobs[run_id] = job
             self._pending.append(run_id)
             self._changed.notify_all()
 
@@ -580,51 +649,47 @@ class JobQueue:
         killer.start()
 
     def _record(self, run_id: str, **changes) -> None:
-        self._unsaved[run_id] = {**self._unsaved.get(run_id, {}), **changes}
+        self._jobs[run_id] = {**self._jobs[run_id], **changes}
+        self._unsaved.setdefault(run_id, "")
         self._save()
 
     def _save(self) -> None:
         # A save that fails (a full disk, say) must not stop the worker: the
-        # state is kept in memory, shown by runs(), and tried again with every
-        # later save and every runs(). It is let go only once it is in the
-        # folder, or the folder is gone.
-        for run_id, pending in list(self._unsaved.items()):
+        # run stays with the queue, shown by runs() with the reason, and is
+        # written again with every later save and every runs(). The whole
+        # record is written from the queue's copy; the file is not read first.
+        for run_id in list(self._unsaved):
             run_dir = self.runs_dir / run_id
-            state = {key: value for key, value in pending.items() if key != "unsaved"}
             try:
-                manifest = read_manifest(run_dir)
-                if manifest is None and not run_dir.is_dir():
-                    del self._unsaved[run_id]  # the run was removed
-                    continue
-                if manifest is None:  # not read is not saved; it may be readable later
-                    raise OSError("its run.json could not be read")
-                write_manifest(run_dir, {**manifest, **state})
-                del self._unsaved[run_id]
+                if run_dir.is_dir():
+                    write_manifest(run_dir, self._jobs[run_id])
+                del self._unsaved[run_id]  # saved, or the run's folder was removed
             except OSError as error:
-                self._unsaved[run_id] = {**state, "unsaved": str(error)}
+                self._unsaved[run_id] = str(error)
+        # A run that has ended and is saved is read from its folder from now on.
+        for run_id in [run_id for run_id in self._jobs if run_id not in self._unsaved
+                       and run_id not in self._pending and run_id != self._current]:
+            del self._jobs[run_id]
 
     def _start(self, run_id: str):
-        """Launch a queued run. None when it did not start; the run records why."""
-        run_dir = self.runs_dir / run_id
-        manifest = read_manifest(run_dir)
-        if manifest is None:  # removed or damaged while it waited
-            return None
+        """Launch a queued run from the queue's copy of it.
+
+        None when it did not start; the run records why.
+        """
+        job, run_dir = self._jobs[run_id], self.runs_dir / run_id
         log = None
         try:
-            if manifest["kind"] != "generate":
-                # Built again from the run's own settings and saved run. That
-                # checks the saved run still holds its checkpoints (it may have
-                # been moved or emptied while this one waited), and the run is
-                # launched only if run.json's command is exactly that command:
-                # one source, the strict resume, nothing added.
-                if _finishing_command(manifest, run_dir) != manifest["command"]:
-                    raise ValueError("its command is not the one its settings and saved run give.")
+            if job["kind"] != "generate":
+                # The saved run may have been moved or emptied while this one
+                # waited. A refinish is also refused by the generator itself
+                # then: its command carries --resume-only.
+                _finishable(job["source"])
             log = open(run_dir / LOG_NAME, "ab")
             process = subprocess.Popen(
-                manifest["command"], cwd=self._cwd, env=self._env, stdout=log,
+                job["command"], cwd=self._cwd, env=self._env, stdout=log,
                 stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                 pass_fds=(self._lock_file.fileno(),))  # the generator shares the folder lock
-        except (OSError, ValueError, TypeError) as error:
+        except (OSError, ValueError) as error:
             if log is not None:
                 log.close()
             self._record(run_id, status="finished", error=str(error), finished_at=_now())
@@ -658,9 +723,9 @@ class JobQueue:
                     status = "interrupted"
                 else:
                     status = "finished"
-                self._record(run_id, status=status, exit_code=exit_code, finished_at=_now())
                 self._cancelling.discard(run_id)
-                self._current = self._process = None
+                self._current = self._process = None  # before the save, which lets ended runs go
+                self._record(run_id, status=status, exit_code=exit_code, finished_at=_now())
 
 
 # --- Preflight ---------------------------------------------------------------

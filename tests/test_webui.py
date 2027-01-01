@@ -98,6 +98,12 @@ def _seen(queue, run_id):
     return {run["id"]: run for run in queue.runs()}[run_id]
 
 
+def _unmeshed(scene):
+    """Leave the mesh in the file and take it out of the scene that is drawn."""
+    for node in scene["nodes"]:
+        node.pop("mesh", None)
+
+
 def _until(probe, timeout=30):
     """The first truthy value ``probe`` returns."""
     deadline = time.monotonic() + timeout
@@ -390,6 +396,33 @@ def test_a_refinish_run_records_its_source_and_keeps_its_own_outputs(tmp_path):
     assert not (runs / rebuilt["id"] / "output.glb").exists()
 
 
+def test_the_finishing_settings_of_a_saved_run_are_read_from_its_record(tmp_path):
+    runs = tmp_path / "runs"
+    detailed = webui.create_generate_run(
+        runs, webui.replace(webui.PRESETS["detailed"], keep_largest=True), [_image(tmp_path)],
+        python="python", script=GENERATE)
+    checkpoints = runs / detailed["id"] / "checkpoints"
+
+    assert webui.finish_recipe(checkpoints) == webui.FinishSettings(
+        target_faces=500_000, texture_size=4096, fill_holes=False, repair_exterior=True,
+        simplify_first=True, keep_largest=True)
+    # A folder made in a terminal has no record, and a record may hold nothing usable.
+    assert webui.finish_recipe(tmp_path / "from-the-cli") is None
+    for unusable in ({"target_faces": "many"}, {"texture_size": 0}, {"keep_largest": "yes"}):
+        (runs / detailed["id"] / "run.json").write_text(json.dumps(
+            {**detailed, "settings": {**detailed["settings"], **unusable}}))
+        assert webui.finish_recipe(checkpoints) is None
+
+
+def test_a_single_pass_is_recorded_at_the_512_it_runs_at(tmp_path):
+    preview = webui.PRESETS["preview"]
+    assert (preview.cascade, preview.resolution) == (False, 512)
+    with pytest.raises(ValueError, match="512"):
+        webui.generate_command(webui.replace(preview, resolution=768), [tmp_path / "a.png"],
+                               output=tmp_path / "o.glb", checkpoints=tmp_path / "ck",
+                               python="python", script=GENERATE)
+
+
 # --- Status: a run may not look finished unless its own GLB is intact --------
 
 
@@ -433,11 +466,25 @@ def test_exit_zero_with_an_intact_glb_succeeds(tmp_path, glb):
     _rescened(lambda scene: _positions(scene).update(bufferView=99)),
     _rescened(lambda scene: _triangles(scene).update(count=0)),  # vertices, and no triangle
     _rescened(lambda scene: None, keep_data=False),              # the vertex data is gone
+    # Triangles are there, and nothing a viewer could draw them from.
+    _rescened(lambda scene: _positions(scene).update(count=4)),  # faces point past the vertices
+    _rescened(lambda scene: _positions(scene).update(count=1)),
+    _rescened(_unmeshed),                                        # a mesh no node of the scene uses
 ])
 def test_exit_zero_without_an_intact_glb_fails(tmp_path, glb):
     status, detail = _finished(tmp_path, 0, glb)
     assert status == "failed"
     assert "GLB" in detail
+
+
+def test_a_models_faces_are_counted_from_its_glb(tmp_path):
+    model = tmp_path / "model.glb"
+    model.write_bytes(_glb())
+    assert webui.glb_faces(model) == 12  # a box
+
+    model.write_bytes(_glb()[:-20])
+    assert webui.glb_faces(model) is None
+    assert webui.glb_faces(tmp_path / "absent.glb") is None
 
 
 def test_a_run_is_judged_by_the_glb_in_its_own_folder(tmp_path):
@@ -530,7 +577,7 @@ def test_a_job_runs_to_a_succeeded_run_with_its_log(tmp_path):
     queue = webui.JobQueue(runs, cwd=REPO)
     try:
         run = _fake_run(runs, tmp_path, seed=11)
-        queue.submit(run["id"])
+        queue.submit(run)
         assert _wait(runs, queue, run["id"], {"succeeded", "failed"})[0] == "succeeded"
     finally:
         queue.close()
@@ -549,9 +596,10 @@ def test_jobs_never_overlap(tmp_path):
     queue = webui.JobQueue(runs, cwd=REPO, env={"FAKE_GENERATE_DELAY": "0.02",
                                                 "FAKE_GENERATE_TRACE": str(trace)})
     try:
-        ids = [_fake_run(runs, tmp_path, seed=seed)["id"] for seed in (1, 2, 3)]
-        for run_id in ids:
-            queue.submit(run_id)
+        made = [_fake_run(runs, tmp_path, seed=seed) for seed in (1, 2, 3)]
+        ids = [run["id"] for run in made]
+        for run in made:
+            queue.submit(run)
         assert _status(runs, queue, ids[2])[0] == "queued"
         for run_id in ids:
             assert _wait(runs, queue, run_id, {"succeeded", "failed"})[0] == "succeeded"
@@ -568,7 +616,7 @@ def test_a_failing_process_is_a_failed_run_with_its_exit_code(tmp_path):
     queue = webui.JobQueue(runs, cwd=REPO, env={"FAKE_GENERATE_EXIT": "3"})
     try:
         run = _fake_run(runs, tmp_path)
-        queue.submit(run["id"])
+        queue.submit(run)
         status, detail = _wait(runs, queue, run["id"], {"succeeded", "failed"})
     finally:
         queue.close()
@@ -582,7 +630,7 @@ def test_exit_zero_without_output_is_a_failed_run(tmp_path):
     queue = webui.JobQueue(runs, cwd=REPO, env={"FAKE_GENERATE_SKIP_GLB": "1"})
     try:
         run = _fake_run(runs, tmp_path)
-        queue.submit(run["id"])
+        queue.submit(run)
         status, _ = _wait(runs, queue, run["id"], {"succeeded", "failed"})
     finally:
         queue.close()
@@ -599,8 +647,8 @@ def test_a_command_that_cannot_start_fails_its_run_and_the_queue_carries_on(tmp_
             runs, webui.PRESETS["preview"], [_image(tmp_path)],
             python=tmp_path / "no-such-python", script=FAKE)
         after = _fake_run(runs, tmp_path)
-        queue.submit(broken["id"])
-        queue.submit(after["id"])
+        queue.submit(broken)
+        queue.submit(after)
         status, detail = _wait(runs, queue, broken["id"], {"succeeded", "failed"})
         assert _wait(runs, queue, after["id"], {"succeeded", "failed"})[0] == "succeeded"
     finally:
@@ -628,8 +676,8 @@ def test_finishing_whose_saved_run_went_missing_while_queued_never_starts(tmp_pa
         else:
             run = webui.create_rebuild_run(runs, webui.RebuildSettings(), source,
                                            python=sys.executable)
-        queue.submit(ahead["id"])
-        queue.submit(run["id"])
+        queue.submit(ahead)
+        queue.submit(run)
         source.rename(tmp_path / "moved")
         status, detail = _wait(runs, queue, run["id"], {"succeeded", "failed"})
     finally:
@@ -640,37 +688,130 @@ def test_finishing_whose_saved_run_went_missing_while_queued_never_starts(tmp_pa
     assert trace.read_text().count("start") == 1
 
 
-def test_a_damaged_run_cannot_be_queued(tmp_path):
+def test_the_queue_takes_a_queued_run_of_its_own_folder_once(tmp_path):
     runs = tmp_path / "runs"
-    queue = webui.JobQueue(runs, cwd=REPO)
+    queue = webui.JobQueue(runs, cwd=REPO, env={"FAKE_GENERATE_DELAY": "30"})
     try:
         run = _fake_run(runs, tmp_path)
-        del run["command"]
-        (runs / run["id"] / "run.json").write_text(json.dumps(run))
-        with pytest.raises(ValueError, match="not a queued run"):
-            queue.submit(run["id"])
+        elsewhere = _fake_run(tmp_path / "other-runs", tmp_path, seed=2)
+        unfit = [{key: value for key, value in run.items() if key != "command"},
+                 {**run, "status": "finished"}, {**run, "id": ".."}, elsewhere, run["id"]]
+        for offered in unfit:
+            with pytest.raises(ValueError, match="not a queued run"):
+                queue.submit(offered)
+        queue.submit(run)
+        with pytest.raises(ValueError, match="already queued"):
+            queue.submit(run)
     finally:
         queue.close()
 
 
-def test_a_run_damaged_while_queued_is_skipped_and_the_queue_carries_on(tmp_path):
+MEDDLES = {
+    "not-json": lambda record, run, marker: record.write_text("{"),
+    "another-command": lambda record, run, marker: record.write_text(json.dumps(
+        {**run, "command": [sys.executable, "-c", f"open({str(marker)!r}, 'w')"]})),
+    "removed": lambda record, run, marker: record.unlink(),
+    "unreadable": lambda record, run, marker: record.chmod(0),
+}
+
+
+@pytest.mark.parametrize("meddle", MEDDLES.values(), ids=MEDDLES)
+def test_the_queue_launches_what_it_queued_whatever_happens_to_the_record(tmp_path, meddle):
+    # run.json is the queue's record of a run. It is not the run's instructions.
     runs = tmp_path / "runs"
+    marker = tmp_path / "another-command-ran"
     queue = webui.JobQueue(runs, cwd=REPO, env={"FAKE_GENERATE_DELAY": "0.05"})
     try:
         ahead = _fake_run(runs, tmp_path, seed=1)
-        damaged = _fake_run(runs, tmp_path, seed=2)
+        waiting = _fake_run(runs, tmp_path, seed=2)
         after = _fake_run(runs, tmp_path, seed=3)
-        for run in (ahead, damaged, after):
-            queue.submit(run["id"])
-        del damaged["command"]
-        (runs / damaged["id"] / "run.json").write_text(json.dumps(damaged))
+        for run in (ahead, waiting, after):
+            queue.submit(run)
+        meddle(runs / waiting["id"] / "run.json", waiting, marker)
+        shown = {run["id"]: run["status"] for run in queue.runs()}
 
         assert _wait(runs, queue, after["id"], {"succeeded", "failed"}, timeout=10)[0] == "succeeded"
         assert queue.live() == frozenset()
     finally:
         queue.close()
 
-    assert not (runs / damaged["id"] / "log.txt").exists()
+    assert shown.get(waiting["id"]) == "queued"
+    assert "fake generator, seed 2" in webui.read_log(runs / waiting["id"])
+    assert not marker.exists()
+    saved = webui.read_manifest(runs / waiting["id"])
+    assert saved["command"] == waiting["command"]
+    assert (saved["status"], saved["exit_code"]) == ("finished", 0)
+
+
+def test_a_waiting_rebuild_whose_record_is_rewritten_does_not_stop_the_queue(tmp_path):
+    runs = tmp_path / "runs"
+    source = tmp_path / "source"
+    _save_sphere(source)
+    stand_in = tmp_path / "python"  # in place of the interpreter that would run the real rebuild
+    stand_in.write_text("#!/bin/sh\necho rebuild stand-in\n")
+    stand_in.chmod(0o755)
+    queue = webui.JobQueue(runs, cwd=REPO, env={"FAKE_GENERATE_DELAY": "0.05"})
+    try:
+        ahead = _fake_run(runs, tmp_path, seed=1)
+        rebuild = webui.create_rebuild_run(runs, webui.RebuildSettings(), source, python=stand_in)
+        after = _fake_run(runs, tmp_path, seed=3)
+        for run in (ahead, rebuild, after):
+            queue.submit(run)
+        (runs / rebuild["id"] / "run.json").write_text(json.dumps(
+            {**rebuild, "settings": {**rebuild["settings"], "project_back": 10**400}}))
+
+        assert _wait(runs, queue, after["id"], {"succeeded", "failed"}, timeout=10)[0] == "succeeded"
+    finally:
+        queue.close()
+
+    assert "rebuild stand-in" in webui.read_log(runs / rebuild["id"])
+    assert webui.read_manifest(runs / rebuild["id"])["settings"] == rebuild["settings"]
+
+
+def test_a_running_run_whose_record_is_damaged_is_still_shown_and_can_be_stopped(tmp_path):
+    pytest.importorskip("gradio")
+    import app
+
+    runs = tmp_path / "runs"
+    queue = webui.JobQueue(runs, cwd=REPO, env={"FAKE_GENERATE_DELAY": "30"})
+    try:
+        refresh = _callback(app.build_ui(queue, python=sys.executable, script=FAKE,
+                                         check_weights=False), "refresh")
+        run = _fake_run(runs, tmp_path)
+        queue.submit(run)
+        _until(lambda: _seen(queue, run["id"])["status"] == "running")
+        (runs / run["id"] / "run.json").write_text("{")
+        drawn = refresh(run["id"], {})
+        stopped = queue.cancel(run["id"])
+        _until(lambda: queue.live() == frozenset())
+        saved = webui.read_manifest(runs / run["id"])
+    finally:
+        queue.close()
+
+    # refresh returns: run list, status, stages, log, command, model, download, stop button, ...
+    assert [run_id for _, run_id in drawn[0]["choices"]] == [run["id"]]
+    assert "Running" in drawn[1] and drawn[7]["visible"] is True
+    assert stopped is True
+    assert saved is not None and saved["status"] == "cancelled"
+    assert saved["command"] == run["command"]
+
+
+def test_a_run_that_has_ended_is_read_from_its_folder_again(tmp_path):
+    # The queue answers for a run only until its ending is saved.
+    runs = tmp_path / "runs"
+    queue = webui.JobQueue(runs, cwd=REPO)
+    try:
+        run = _fake_run(runs, tmp_path)
+        queue.submit(run)
+        assert _wait(runs, queue, run["id"], {"succeeded", "failed"})[0] == "succeeded"
+        _until(lambda: queue.live() == frozenset())
+        listed = [seen["id"] for seen in queue.runs()]
+        shutil.rmtree(runs / run["id"])
+        after_removal = queue.runs()
+    finally:
+        queue.close()
+
+    assert listed == [run["id"]] and after_removal == []
 
 
 @pytest.mark.parametrize("unsaved", [{"running"}, {"finished"}, {"running", "finished"}],
@@ -692,8 +833,8 @@ def test_a_run_whose_state_cannot_be_saved_is_still_seen_through(tmp_path, monke
             save(run_dir, manifest)
 
         monkeypatch.setattr(webui, "write_manifest", full_disk)
-        queue.submit(first["id"])
-        queue.submit(second["id"])
+        queue.submit(first)
+        queue.submit(second)
 
         assert _wait(runs, queue, second["id"], {"succeeded", "failed"}, timeout=10)[0] == "succeeded"
         assert queue.live() == frozenset()
@@ -726,7 +867,7 @@ def test_the_page_says_when_a_runs_state_could_not_be_saved_until_it_is(tmp_path
             save(run_dir, manifest)
 
         monkeypatch.setattr(webui, "write_manifest", full_disk)
-        queue.submit(first["id"])
+        queue.submit(first)
         _until(lambda: _seen(queue, first["id"])["status"] == "running")
         during = refresh(first["id"], {})[1]
         _until(lambda: _seen(queue, first["id"])["status"] == "finished")
@@ -741,41 +882,6 @@ def test_the_page_says_when_a_runs_state_could_not_be_saved_until_it_is(tmp_path
     assert "Done" in after and "No space left" in after
     assert "Done" in recovered and "No space left" not in recovered
     assert webui.read_manifest(runs / first["id"])["status"] == "finished"
-
-
-@pytest.mark.parametrize("kind, tamper", [
-    ("refinish", lambda command, other: command.__setitem__(command.index("--resume") + 1, other)),
-    ("refinish", lambda command, other: command.append(f"--resume={other}")),  # the last one wins
-    ("refinish", lambda command, other: command.remove("--resume-only")),
-    ("rebuild", lambda command, other: command.__setitem__(3, other)),
-    ("rebuild", lambda command, other: command.append("--no-such-option")),
-], ids=["another-folder", "second-resume", "not-strict", "rebuild-another-folder",
-        "rebuild-extra-option"])
-def test_a_finishing_command_that_is_not_the_one_its_run_records_never_starts(
-        tmp_path, kind, tamper):
-    # The queue launches a finishing command only if it is the one this module
-    # builds from the run's own settings and saved run.
-    runs = tmp_path / "runs"
-    trace = tmp_path / "trace.txt"
-    source = tmp_path / "source"
-    _save_sphere(source)
-    queue = webui.JobQueue(runs, cwd=REPO, env={"FAKE_GENERATE_TRACE": str(trace)})
-    try:
-        if kind == "refinish":
-            run = webui.create_refinish_run(runs, webui.FinishSettings(), source,
-                                            python=sys.executable, script=FAKE)
-        else:
-            run = webui.create_rebuild_run(runs, webui.RebuildSettings(), source,
-                                           python=sys.executable)
-        tamper(run["command"], str(tmp_path / "absent"))
-        (runs / run["id"] / "run.json").write_text(json.dumps(run))
-        queue.submit(run["id"])
-        status, detail = _wait(runs, queue, run["id"], {"succeeded", "failed"})
-    finally:
-        queue.close()
-
-    assert status == "failed" and "did not start" in detail
-    assert not trace.exists() and not (runs / run["id"] / "log.txt").exists()
 
 
 SECOND_DECISION = """
@@ -818,14 +924,14 @@ def test_the_generator_asked_only_to_resume_decides_once(tmp_path):
     assert not (tmp_path / "out.glb").exists()
 
 
-def test_state_that_could_not_be_read_back_is_kept_until_it_is_saved(tmp_path):
-    # The save reads run.json first. Failing to read it is not having saved.
+def test_a_run_whose_record_cannot_be_read_still_has_its_ending_saved(tmp_path):
+    # The queue writes the record from its own copy. It never reads it back first.
     runs = tmp_path / "runs"
     queue = webui.JobQueue(runs, cwd=REPO, env={"FAKE_GENERATE_DELAY": "0.2"})
     try:
         run = _fake_run(runs, tmp_path)
         record = runs / run["id"] / "run.json"
-        queue.submit(run["id"])
+        queue.submit(run)
         _until(lambda: webui.read_manifest(runs / run["id"])["status"] == "running")
         record.chmod(0)
         try:
@@ -877,7 +983,7 @@ def test_a_refinish_whose_saved_run_vanishes_at_launch_generates_nothing(tmp_pat
         run = webui.create_refinish_run(runs, webui.FinishSettings(), source,
                                         python=sys.executable, script=GENERATE)
         monkeypatch.setattr(webui.subprocess, "Popen", vanish_then_launch)
-        queue.submit(run["id"])
+        queue.submit(run)
         status, _ = _wait(runs, queue, run["id"], {"succeeded", "failed"}, timeout=300)
     finally:
         queue.close()
@@ -910,10 +1016,10 @@ def test_a_busy_folder_message_points_at_no_process_to_stop(tmp_path):
 
 
 OWNER = """
-import sys, time
+import json, sys, time
 from trellmlx import webui
 queue = webui.JobQueue(sys.argv[1], cwd=sys.argv[2])
-queue.submit(sys.argv[3])
+queue.submit(json.loads(sys.argv[3]))
 time.sleep(600)
 """
 
@@ -929,7 +1035,7 @@ def test_a_generator_that_outlives_a_killed_app_keeps_the_runs_folder(tmp_path):
     owner = generator = None
     try:
         owner = subprocess.Popen(
-            [sys.executable, "-c", OWNER, str(runs), str(REPO), run["id"]], env=env)
+            [sys.executable, "-c", OWNER, str(runs), str(REPO), json.dumps(run)], env=env)
         _until(lambda: trace.exists() and "start" in trace.read_text())
         generator = int(trace.read_text().split()[1])
         _until(lambda: webui.read_manifest(runs / run["id"])["status"] == "running")
@@ -970,7 +1076,7 @@ def test_cancelling_a_running_job_stops_its_process(tmp_path):
     queue = webui.JobQueue(runs, cwd=REPO, env={"FAKE_GENERATE_DELAY": "30"})
     try:
         run = _fake_run(runs, tmp_path)
-        queue.submit(run["id"])
+        queue.submit(run)
         _wait(runs, queue, run["id"], {"running"})
         pid = webui.read_manifest(runs / run["id"])["pid"]
         os.kill(pid, 0)
@@ -992,8 +1098,8 @@ def test_cancelling_a_queued_job_means_it_never_starts(tmp_path):
     try:
         first = _fake_run(runs, tmp_path, seed=1)
         second = _fake_run(runs, tmp_path, seed=2)
-        queue.submit(first["id"])
-        queue.submit(second["id"])
+        queue.submit(first)
+        queue.submit(second)
         _wait(runs, queue, first["id"], {"running"})
         deadline = time.monotonic() + 30
         while not trace.exists() and time.monotonic() < deadline:
@@ -1015,7 +1121,7 @@ def test_closing_the_queue_stops_the_running_process(tmp_path):
     queue = webui.JobQueue(runs, cwd=REPO, env={"FAKE_GENERATE_DELAY": "30"})
     try:
         run = _fake_run(runs, tmp_path)
-        queue.submit(run["id"])
+        queue.submit(run)
         _wait(runs, queue, run["id"], {"running"})
         pid = webui.read_manifest(runs / run["id"])["pid"]
     finally:
@@ -1051,7 +1157,7 @@ def test_refinish_drives_the_real_generator_from_saved_checkpoints(tmp_path):
     try:
         run = webui.create_refinish_run(runs, settings, source,
                                         python=sys.executable, script=GENERATE)
-        queue.submit(run["id"])
+        queue.submit(run)
         status, detail = _wait(runs, queue, run["id"], {"succeeded", "failed"}, timeout=300)
     finally:
         queue.close()
@@ -1157,7 +1263,7 @@ def test_the_page_redraws_from_run_folders_even_when_the_newest_is_damaged(tmp_p
         done = _fake_run(runs, tmp_path, seed=1)
         newest = _fake_run(runs, tmp_path, seed=2)
         for run in (done, newest):
-            queue.submit(run["id"])
+            queue.submit(run)
             _wait(runs, queue, run["id"], {"succeeded", "failed"})
         saved = webui.read_manifest(runs / newest["id"])
         (runs / newest["id"] / "run.json").write_text(json.dumps(damage(saved)))
@@ -1185,7 +1291,7 @@ def test_the_page_redraws_when_an_older_runs_model_cannot_be_read(tmp_path):
         older = _fake_run(runs, tmp_path, seed=1)
         newest = _fake_run(runs, tmp_path, seed=2)
         for run in (older, newest):
-            queue.submit(run["id"])
+            queue.submit(run)
             assert _wait(runs, queue, run["id"], {"succeeded", "failed"})[0] == "succeeded"
         unreadable = runs / older["id"] / "output.glb"
         unreadable.chmod(0)
@@ -1235,6 +1341,85 @@ def test_only_cascade_runs_wait_for_the_high_resolution_shape_weights(tmp_path, 
     assert status == "succeeded", detail
     assert "512" in notice and "can't start yet" not in notice
     assert "hf download microsoft/TRELLIS.2-4B" in notice
+    # The record says what ran: the Preview preset, a single pass at 512.
+    assert (run["preset"], run["settings"]["cascade"], run["settings"]["resolution"]) == (
+        "preview", False, 512)
+
+
+def test_the_page_shows_the_faces_a_model_has_beside_the_faces_asked_for(tmp_path):
+    pytest.importorskip("gradio")
+    import app
+
+    runs = tmp_path / "runs"
+    queue = webui.JobQueue(runs, cwd=REPO)
+    try:
+        refresh = _callback(app.build_ui(queue, python=sys.executable, script=FAKE,
+                                         check_weights=False), "refresh")
+        run = _fake_run(runs, tmp_path)
+        queue.submit(run)
+        assert _wait(runs, queue, run["id"], {"succeeded", "failed"})[0] == "succeeded"
+        status = refresh(run["id"], {})[1]
+    finally:
+        queue.close()
+
+    # The stand-in generator's model has 320 faces whatever is asked for.
+    assert "320 faces" in status and "target 100,000" in status
+
+
+def test_refinish_opens_with_no_saved_run_picked(tmp_path):
+    # A run picked for the reader would sit beside the form's defaults, not its own settings.
+    pytest.importorskip("gradio")
+    import app
+
+    runs = tmp_path / "runs"
+    saved = _fake_run(runs, tmp_path)
+    _save_sphere(runs / saved["id"] / "checkpoints")
+    queue = webui.JobQueue(runs, cwd=REPO)
+    try:
+        blocks = app.build_ui(queue, python=sys.executable, script=FAKE, check_weights=False)
+    finally:
+        queue.close()
+
+    [source] = [block for block in blocks.blocks.values()
+                if getattr(block, "label", None) == "Saved run"]
+    assert [value for _, value in source.choices] == [str(runs / saved["id"] / "checkpoints")]
+    assert source.value is None
+
+
+def test_refinish_starts_from_the_settings_of_the_saved_run_it_is_pointed_at(tmp_path):
+    pytest.importorskip("gradio")
+    import app
+
+    runs = tmp_path / "runs"
+    queue = webui.JobQueue(runs, cwd=REPO)
+    try:
+        blocks = app.build_ui(queue, python=sys.executable, script=FAKE, check_weights=False)
+        pick, show_method = _callback(blocks, "pick_source"), _callback(blocks, "show_method")
+        detailed = webui.create_generate_run(
+            runs, webui.replace(webui.PRESETS["detailed"], keep_largest=True),
+            [_image(tmp_path)], python=sys.executable, script=FAKE)
+        queue.submit(detailed)
+        assert _wait(runs, queue, detailed["id"], {"succeeded", "failed"})[0] == "succeeded"
+        picked = pick(str(runs / detailed["id"] / "checkpoints"))
+        pasted = pick(str(tmp_path / "from-the-cli"))
+        cleared = pick(None)
+        switched = show_method("rebuild")
+    finally:
+        queue.close()
+
+    # pick_source returns: target faces, texture size, simplify first, fill holes,
+    # repair, keep largest, and a sentence saying where the values came from.
+    assert tuple(picked[:6]) == (500_000, 4096, True, False, True, True)
+    assert detailed["id"] in picked[6] and "500,000" in picked[6] and "4096" in picked[6]
+    assert "320 faces" in picked[6]  # what the stand-in generator's model really holds
+    defaults = webui.FinishSettings()
+    assert tuple(pasted[:6]) == (
+        defaults.target_faces, defaults.texture_size, defaults.simplify_first,
+        defaults.fill_holes, defaults.repair_exterior, defaults.keep_largest)
+    assert "defaults" in pasted[6]
+    # Clearing the field, or switching method, changes none of the values in the form.
+    assert cleared[6] == "" and all("value" not in update for update in cleared[:6])
+    assert len(switched) == 5 and all("value" not in update for update in switched)
 
 
 def test_the_page_is_never_given_a_public_share_link(tmp_path, monkeypatch):
