@@ -48,14 +48,15 @@ hf download microsoft/TRELLIS-image-large
 hf download facebook/dinov3-vitl16-pretrain-lvd1689m
 ```
 
+The three downloads come to about 21 GB. The first run that removes an image's background fetches one more model by itself, about 176 MB.
+
 ### In your browser
 
 ```bash
-uv pip install -e ".[ui]"
 python app.py
 ```
 
-Open the address it prints, normally `http://127.0.0.1:7860`. Add an image or pick the example shoe, choose **Preview** or **Detailed**, and press **Generate**. If model weights are missing, the page names the download command for each. [More about the page](#web-interface).
+Open the address it prints, normally `http://127.0.0.1:7860`. Add an image or pick the example shoe, choose **Preview** or **Detailed**, and press **Generate**. If model weights are missing, the page names the download command for each and notices by itself when they arrive. [More about the page](#web-interface).
 
 ### From the command line
 
@@ -90,7 +91,7 @@ Match the camera, triangle target and texture size. The preview displays both si
 
 ## Web interface
 
-`python app.py` ([install and start](#in-your-browser)) drives the same commands this README describes. **Preview** is the eight-step command above and **Detailed** is the 768 recipe below; **Settings** holds the other controls. The page shows which stage a run has reached, its log, the finished model in a 3D viewer and a download button. The **Refinish** tab changes the face count or texture size of a finished run, or rebuilds its surface, without running the models again. It starts from the settings that run was made with, so two finishes of one run differ only in what you change. A finished model's own face count is shown beside the target it was given; the two often differ.
+`python app.py` ([install and start](#in-your-browser)) drives the same commands this README describes. **Preview** is the eight-step command above and **Detailed** is the 768 recipe below; **Settings** holds the other controls. The page shows which stage a run has reached, its log, the finished model in a 3D viewer and a download button. The **Refinish** tab changes the face count or texture size of a finished run, or rebuilds its surface, without running the models again. It starts from the settings that run was made with, so two finishes of one run differ only in what you change. A rebuild makes its own surface: it takes the face target and texture size and has no cleanup switches. A finished model's own face count is shown beside the target it was given; the two often differ.
 
 Runs go one at a time, each as its own process: memory is returned when a run ends, and **Stop** ends one straight away. Every run keeps its image, exact command, log, checkpoints and GLB in `runs/<time>-<name>/`, so anything started in the page can be repeated or continued from a terminal. If the app is closed with Ctrl-C, the run in progress stops with it. If the app is killed outright, that run carries on by itself and keeps the runs folder; the app will not start there again until it ends.
 
@@ -121,7 +122,8 @@ PYTHONPATH=. python generate.py \
 
 Use a completed checkpoint set containing raw mesh **and decoded texture
 attributes**. A directory with only conditioning or sparse coordinates is not
-a supported finishing resume. Keep each run's outputs in a separate directory.
+a supported finishing resume: `--resume` stops there with an error and never
+starts a new generation. Keep each run's outputs in a separate directory.
 
 The recipes above deliberately select simplify-first and skip hole filling.
 Without overrides, the CLI requests a 1024 cascade, 12 steps, a 200K face

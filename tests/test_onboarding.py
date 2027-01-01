@@ -17,6 +17,18 @@ def test_readme_uses_current_huggingface_cli():
     assert "hf download facebook/dinov3-vitl16-pretrain-lvd1689m" in text
 
 
+def test_the_web_page_needs_no_extra_install():
+    import tomllib
+
+    project = tomllib.loads(Path("pyproject.toml").read_text())["project"]
+
+    # `python app.py` follows the quick start's one install command.
+    assert any(re.match(r"gradio\b", item) for item in project["dependencies"])
+    assert "ui" not in project.get("optional-dependencies", {})
+    assert "[ui]" not in Path("README.md").read_text()
+    assert "[ui]" not in Path("app.py").read_text()
+
+
 def test_readme_local_image_links_exist():
     text = Path("README.md").read_text()
     local_image_sources = [

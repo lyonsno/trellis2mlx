@@ -1,6 +1,6 @@
 """A local web interface for trellis2mlx.
 
-    uv pip install -e ".[ui]"
+    uv pip install -e .
     python app.py
 
 Generation runs as a child process, one run at a time. Every run keeps its
@@ -372,7 +372,9 @@ def build_ui(queue, *, python, script, check_weights=True):
                          ("Rebuild the surface first (experimental)", "rebuild")],
                         value="refinish", label="Method",
                         info="Rebuilding can keep rounded features that turn angular when "
-                             "simplified. It needs Apple's Command Line Tools the first time.")
+                             "simplified. It makes its own surface, so it takes the face target "
+                             "and texture size but none of the cleanup switches. It needs "
+                             "Apple's Command Line Tools the first time.")
                     finishing = webui.FinishSettings()
                     finish_faces = gr.Number(finishing.target_faces, label="Target faces",
                                              precision=0, minimum=0)

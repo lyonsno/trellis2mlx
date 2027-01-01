@@ -20,12 +20,13 @@ dependencies = [
     "rembg[cpu]==2.0.76",
     # pymatting otherwise permits pre-3.12 Numba/llvmlite source releases.
     "numba>=0.60; python_version >= '3.12'",
+    # app.py, the web page.
+    "gradio>=6",
 ]
 
 [project.optional-dependencies]
 dev = ["pytest"]
 image = ["torch", "torchvision", "transformers"]
-ui = ["gradio>=6"]
 
 [tool.setuptools.packages.find]
 include = ["trellmlx*"]

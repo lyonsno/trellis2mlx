@@ -150,6 +150,16 @@ def _status(runs_dir, queue, run_id):
     return webui.run_status(webui.read_manifest(run_dir), run_dir, queue.live())
 
 
+def _no_weights(tmp_path):
+    """Environment for tests that launch the real generator to see it refuse.
+
+    A generator that wrongly carried on into a fresh run finds no models here,
+    so a regression fails the test instead of starting inference on this Mac.
+    """
+    cache = tmp_path / "no-weights"
+    return {"HF_HOME": str(cache), "HF_HUB_CACHE": str(cache / "hub"), "HF_HUB_OFFLINE": "1"}
+
+
 def _wait(runs_dir, queue, run_id, wanted, timeout=30):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -237,8 +247,10 @@ def test_refinish_command_resumes_the_saved_run(tmp_path, monkeypatch):
         python=sys.executable, script=GENERATE)
     args = _parse_with(generate.main, command[1:], monkeypatch)
 
+    # --resume alone: the generator itself refuses a folder it cannot finish from.
+    assert command[:6] == [sys.executable, str(GENERATE), "--resume", str(source),
+                           "--output", str(tmp_path / "o.glb")]
     assert args.resume == str(source)
-    assert args.resume_only is True  # never a fresh generation when the checkpoints are gone
     assert args.image is None
     assert (args.target_faces, args.texture_size) == (50_000, 2048)
     assert (args.no_hole_fill, args.repair_exterior_surface, args.simplify_first) == (True, True, True)
@@ -263,8 +275,8 @@ def test_rebuild_command_is_accepted_by_the_finishing_cli(tmp_path, monkeypatch)
 @pytest.mark.parametrize("builder", ["refinish", "rebuild"])
 @pytest.mark.parametrize("present", [(), ("mesh_raw",), ("texture",)])
 def test_finishing_refuses_a_folder_without_both_mesh_and_texture(tmp_path, builder, present):
-    # generate.py --resume falls through to a full random-conditioned run when
-    # these are absent, so the interface must refuse before launching anything.
+    # The generator refuses such a folder too. The interface says so first,
+    # before a run is made or anything is launched.
     source = tmp_path / "source"
     source.mkdir()
     for stage in present:
@@ -660,8 +672,8 @@ def test_a_command_that_cannot_start_fails_its_run_and_the_queue_carries_on(tmp_
 
 @pytest.mark.parametrize("kind", ["refinish", "rebuild"])
 def test_finishing_whose_saved_run_went_missing_while_queued_never_starts(tmp_path, kind):
-    # generate.py --resume without its checkpoints carries on into a full run,
-    # so the folder is checked again at the moment the run would start.
+    # The folder is checked again at the moment the run would start, so a run
+    # whose source has gone says why without a process being launched for it.
     runs = tmp_path / "runs"
     trace = tmp_path / "trace.txt"
     source = tmp_path / "source"
@@ -769,7 +781,6 @@ def test_a_waiting_rebuild_whose_record_is_rewritten_does_not_stop_the_queue(tmp
 
 
 def test_a_running_run_whose_record_is_damaged_is_still_shown_and_can_be_stopped(tmp_path):
-    pytest.importorskip("gradio")
     import app
 
     runs = tmp_path / "runs"
@@ -850,7 +861,6 @@ def test_a_run_whose_state_cannot_be_saved_is_still_seen_through(tmp_path, monke
 
 
 def test_the_page_says_when_a_runs_state_could_not_be_saved_until_it_is(tmp_path, monkeypatch):
-    pytest.importorskip("gradio")
     import app
 
     runs = tmp_path / "runs"
@@ -901,20 +911,20 @@ def has_checkpoint(folder, stage):
 
 checkpoint.has_checkpoint = has_checkpoint
 import generate
-sys.argv = ["generate.py", "--resume", source, "--resume-only", "--output", sys.argv[2]]
+sys.argv = ["generate.py", "--resume", source, "--output", sys.argv[2]]
 generate.main()
 """
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="the generator imports MLX")
-def test_the_generator_asked_only_to_resume_decides_once(tmp_path):
+def test_the_generator_decides_once_whether_it_can_resume(tmp_path):
     # One decision governs both the refusal and the resume, so checkpoints
     # that vanish after it cannot send the generator on into a fresh run.
     source = tmp_path / "source"
     _save_sphere(source)
     done = subprocess.run(
         [sys.executable, "-c", SECOND_DECISION, str(source), str(tmp_path / "out.glb")],
-        cwd=REPO, env={**os.environ, "PYTHONPATH": str(REPO)},
+        cwd=REPO, env={**os.environ, **_no_weights(tmp_path), "PYTHONPATH": str(REPO)},
         capture_output=True, text=True, timeout=300)
 
     said = done.stdout + done.stderr
@@ -949,21 +959,42 @@ def test_a_run_whose_record_cannot_be_read_still_has_its_ending_saved(tmp_path):
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="the generator imports MLX")
-def test_the_generator_asked_only_to_resume_refuses_a_folder_without_checkpoints(tmp_path):
-    empty = tmp_path / "empty"
-    empty.mkdir()
+@pytest.mark.parametrize("present", [(), ("mesh_raw",), ("texture",)])
+def test_resume_refuses_a_folder_it_cannot_finish_from(tmp_path, present):
+    # --resume finishes a saved run again. It never turns into a fresh
+    # generation, which with no image would be one from random conditioning.
+    folder = tmp_path / "saved"
+    folder.mkdir()
+    for stage in present:
+        np.savez(folder / f"{stage}.npz", x=np.zeros(1))
     done = subprocess.run(
-        [sys.executable, str(GENERATE), "--resume", str(empty), "--resume-only",
+        [sys.executable, str(GENERATE), "--resume", str(folder),
          "--output", str(tmp_path / "out.glb")],
-        cwd=REPO, capture_output=True, text=True, timeout=300)
+        cwd=REPO, env={**os.environ, **_no_weights(tmp_path)},
+        capture_output=True, text=True, timeout=300)
 
     said = done.stdout + done.stderr
-    # Its own refusal, naming the folder: not a usage error, and not a fresh run.
+    # Its own refusal, naming the folder and what it found there: not a usage
+    # error, and not a fresh run.
     assert done.returncode == 1, said
-    assert "--resume-only" in done.stderr and str(empty) in done.stderr
-    assert "usage:" not in said
+    assert str(folder) in done.stderr and "mesh_raw and texture" in done.stderr
+    assert f"found: {', '.join(present) or 'none'}" in done.stderr
+    assert "usage:" not in said and "Traceback" not in said
     assert "full pipeline" not in said and "random conditioning" not in said
+    assert "texture stages" not in said
     assert not (tmp_path / "out.glb").exists()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the generator imports MLX")
+def test_the_generator_has_no_second_resume_option(tmp_path):
+    # Refusing is what --resume does, not something to ask for separately.
+    done = subprocess.run(
+        [sys.executable, str(GENERATE), "--help"],
+        cwd=REPO, capture_output=True, text=True, timeout=300)
+
+    assert done.returncode == 0, done.stderr
+    assert "--resume DIR" in done.stdout
+    assert "--resume-only" not in done.stdout
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="the generator imports MLX")
@@ -978,7 +1009,7 @@ def test_a_refinish_whose_saved_run_vanishes_at_launch_generates_nothing(tmp_pat
         shutil.rmtree(source)
         return launch(command, **options)
 
-    queue = webui.JobQueue(runs, cwd=REPO)
+    queue = webui.JobQueue(runs, cwd=REPO, env=_no_weights(tmp_path))
     try:
         run = webui.create_refinish_run(runs, webui.FinishSettings(), source,
                                         python=sys.executable, script=GENERATE)
@@ -990,7 +1021,7 @@ def test_a_refinish_whose_saved_run_vanishes_at_launch_generates_nothing(tmp_pat
 
     log = webui.read_log(runs / run["id"])
     assert status == "failed", log
-    assert "--resume-only" in log and "usage:" not in log
+    assert "mesh_raw and texture" in log and "usage:" not in log
     assert "full pipeline" not in log and "random conditioning" not in log
     assert not (runs / run["id"] / "output.glb").exists()
 
@@ -1234,7 +1265,6 @@ def test_memory_is_reported_in_gib():
 
 
 def test_the_interface_builds_without_launching(tmp_path):
-    pytest.importorskip("gradio")
     import app
 
     queue = webui.JobQueue(tmp_path / "runs", cwd=REPO)
@@ -1250,7 +1280,6 @@ def test_the_interface_builds_without_launching(tmp_path):
     lambda run: {**run, "started_at": run["started_at"][:19]},  # the start lost its UTC offset
 ], ids=["no-fields", "start-without-offset"])
 def test_the_page_redraws_from_run_folders_even_when_the_newest_is_damaged(tmp_path, damage):
-    pytest.importorskip("gradio")
     import app
 
     runs = tmp_path / "runs"
@@ -1280,7 +1309,6 @@ def test_the_page_redraws_from_run_folders_even_when_the_newest_is_damaged(tmp_p
 
 
 def test_the_page_redraws_when_an_older_runs_model_cannot_be_read(tmp_path):
-    pytest.importorskip("gradio")
     import app
 
     runs = tmp_path / "runs"
@@ -1311,7 +1339,8 @@ def test_the_page_redraws_when_an_older_runs_model_cannot_be_read(tmp_path):
 
 
 def test_only_cascade_runs_wait_for_the_high_resolution_shape_weights(tmp_path, monkeypatch):
-    gr = pytest.importorskip("gradio")
+    import gradio as gr
+
     import app
 
     absent = webui.MissingWeights("microsoft/TRELLIS.2-4B", ("slat_flow_1024.safetensors",))
@@ -1347,7 +1376,6 @@ def test_only_cascade_runs_wait_for_the_high_resolution_shape_weights(tmp_path, 
 
 
 def test_the_page_shows_the_faces_a_model_has_beside_the_faces_asked_for(tmp_path):
-    pytest.importorskip("gradio")
     import app
 
     runs = tmp_path / "runs"
@@ -1368,7 +1396,6 @@ def test_the_page_shows_the_faces_a_model_has_beside_the_faces_asked_for(tmp_pat
 
 def test_refinish_opens_with_no_saved_run_picked(tmp_path):
     # A run picked for the reader would sit beside the form's defaults, not its own settings.
-    pytest.importorskip("gradio")
     import app
 
     runs = tmp_path / "runs"
@@ -1387,7 +1414,6 @@ def test_refinish_opens_with_no_saved_run_picked(tmp_path):
 
 
 def test_refinish_starts_from_the_settings_of_the_saved_run_it_is_pointed_at(tmp_path):
-    pytest.importorskip("gradio")
     import app
 
     runs = tmp_path / "runs"
@@ -1423,7 +1449,6 @@ def test_refinish_starts_from_the_settings_of_the_saved_run_it_is_pointed_at(tmp
 
 
 def test_the_page_is_never_given_a_public_share_link(tmp_path, monkeypatch):
-    pytest.importorskip("gradio")
     import app
 
     # Gradio turns sharing on from this variable when launch() is not told

@@ -167,9 +167,8 @@ def can_refinish(checkpoints) -> bool:
 
 
 def _finishable(source) -> Path:
-    # Without both files a plain generate.py --resume carries on into a full
-    # run with random conditioning. Refused here, and again by the generator
-    # itself: the refinish command passes --resume-only.
+    # generate.py --resume refuses a folder without both files. Refused here
+    # first, so the page says why before a run is made or a process launched.
     if not can_refinish(source):
         raise ValueError(f"{source} needs both mesh_raw.npz and texture.npz to finish from; "
                          "pick a run that completed generation.")
@@ -182,7 +181,7 @@ def refinish_command(settings: FinishSettings, source, *, output, checkpoints,
     source = _finishable(source)
     if Path(checkpoints).resolve() == source.resolve():
         raise ValueError("A refinished run keeps its own checkpoints, apart from its source.")
-    return [str(python), str(script), "--resume", str(source), "--resume-only",
+    return [str(python), str(script), "--resume", str(source),
             "--output", str(output), "--save-checkpoints", str(checkpoints),
             *_finish_flags(settings)]
 
@@ -681,8 +680,7 @@ class JobQueue:
         try:
             if job["kind"] != "generate":
                 # The saved run may have been moved or emptied while this one
-                # waited. A refinish is also refused by the generator itself
-                # then: its command carries --resume-only.
+                # waited. The generator refuses such a folder too.
                 _finishable(job["source"])
             log = open(run_dir / LOG_NAME, "ab")
             process = subprocess.Popen(

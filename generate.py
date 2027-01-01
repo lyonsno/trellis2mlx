@@ -1602,10 +1602,9 @@ def main():
                         help="Cooperatively exit with a checkpoint-yield receipt if PATH exists "
                         "after a durable checkpoint boundary. Requires --save-checkpoints.")
     parser.add_argument("--resume", metavar="DIR",
-                        help="Resume from checkpoints in DIR (skips completed inference stages)")
-    parser.add_argument("--resume-only", action="store_true",
-                        help="With --resume: exit with an error, instead of running the full "
-                        "pipeline, when DIR lacks the mesh_raw and texture checkpoints.")
+                        help="Finish a saved run again without running the models: simplify, "
+                        "unwrap and bake from the mesh_raw and texture checkpoints in DIR. "
+                        "Exits with an error when DIR does not hold both.")
     parser.add_argument("--edit-target", metavar="IMAGE",
                         help="VS3D editing: target reference image showing desired appearance. "
                              "Requires --image (source). Stage 1 uses VS3D RASI+PMG guidance "
@@ -1628,8 +1627,6 @@ def main():
         parser.error("--no-hole-fill changes --reference-cleanup; use the local cleanup route")
     os.environ["TRELLIS2MLX_QK_NORM_BACKEND"] = args.qk_norm_backend
 
-    if args.resume_only and not args.resume:
-        parser.error("--resume-only requires --resume")
     if args.checkpoint_stop_file and not args.save_checkpoints:
         parser.error("--save-checkpoints is required when --checkpoint-stop-file is set")
     if args.stop_after_stage and not args.save_checkpoints:
@@ -1910,17 +1907,18 @@ def main():
     if args.resume:
         from trellmlx.checkpoint import has_checkpoint, list_checkpoints
         available = list_checkpoints(args.resume)
-        print(f"Resuming from {args.resume} (stages: {', '.join(available)})", flush=True)
 
-        # Decided once: with --resume-only a folder that passes here and is
-        # emptied afterwards fails in the bound loader below, never falls through.
-        resumable = (has_checkpoint(args.resume, "texture")
-                     and has_checkpoint(args.resume, "mesh_raw"))
-        if args.resume_only and not resumable:
-            raise SystemExit(f"--resume-only: {args.resume} lacks the mesh_raw and texture "
-                             "checkpoints, so there is nothing to resume.")
-
-        if resumable:
+        # --resume finishes a saved run; it never becomes a fresh generation.
+        # Decided once: a folder that passes here and is emptied afterwards
+        # fails in the bound loader below.
+        if not (has_checkpoint(args.resume, "texture")
+                and has_checkpoint(args.resume, "mesh_raw")):
+            raise SystemExit(
+                f"--resume: {args.resume} needs both the mesh_raw and texture checkpoints "
+                f"to finish from (found: {', '.join(available) or 'none'}). Resuming part-way "
+                "through generation is not implemented; run without --resume to generate.")
+        else:
+            print(f"Resuming from {args.resume} (stages: {', '.join(available)})", flush=True)
             mesh_data, tex_data, resume_source_identity = (
                 _load_bound_resume_inputs(args.resume)
             )
@@ -2061,12 +2059,6 @@ def main():
                 print("  WARNING: Empty mesh!", flush=True)
             print(f"\nResume total: {time.perf_counter()-t_total:.1f}s", flush=True)
             return
-
-        elif has_checkpoint(args.resume, "mesh_raw"):
-            print("  Only mesh checkpoint found — will re-run texture stages", flush=True)
-            # Could add partial resume here later
-        else:
-            print(f"  No usable checkpoints in {args.resume}, running full pipeline", flush=True)
 
     mx.random.seed(args.seed)
     n_steps = args.steps
