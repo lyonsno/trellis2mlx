@@ -9,6 +9,7 @@ so anything started here can be repeated or continued from a terminal.
 """
 import argparse
 import atexit
+import math
 import random
 import shlex
 import signal
@@ -58,7 +59,8 @@ def _whole(name, value):
         number = float(value)
     except (TypeError, ValueError):
         raise ValueError(f"{name} needs a whole number.") from None
-    if number != int(number):
+    # Texture size takes typed text, and float() reads "inf" and "nan".
+    if not math.isfinite(number) or number != int(number):
         raise ValueError(f"{name} needs a whole number, not {value}.")
     return int(number)
 
@@ -69,6 +71,12 @@ def _mode(settings):
 
 def _size(count):
     return f"{count / 1e6:.1f} MB" if count >= 1e6 else f"{max(1, round(count / 1e3))} KB"
+
+
+def _download_size(gigabytes):
+    if gigabytes >= 10:
+        return f"{gigabytes:.0f} GB"
+    return f"{gigabytes:.1f} GB" if gigabytes >= 1 else f"{gigabytes * 1000:.0f} MB"
 
 
 def _faces(delivered, asked):
@@ -99,17 +107,21 @@ def _weights_notice(report, preview_report):
                if preview_report else
                "**The high-resolution shape weights are missing, so only 512 runs (the Preview "
                "preset) can start.**")
-    lines = [f"{blocked} Refinishing a saved run still works. In a terminal:", "", "```bash"]
+    lines = [f"{blocked} Refinishing a saved run still works."]
+    total = sum(item.gigabytes for item in report)
+    if total:
+        lines[0] += f" The downloads come to about {_download_size(total)}."
+    gated = [item.repo for item in report if item.gated]
+    for repo in gated:
+        lines += ["", f"`{repo}` is gated: request access at https://huggingface.co/{repo} "
+                      "before you log in."]
+    commands = [item.command for item in report if item.repo]
+    if commands:
+        # The login comes first. After the other downloads, a paste of the
+        # whole block would stop at it with most of the waiting already done.
+        lines += ["", "In a terminal:", "", "```bash",
+                  *(["hf auth login"] if gated else []), *commands, "```"]
     for item in report:
-        if item.gated:
-            lines.append("hf auth login")
-        if item.repo:
-            lines.append(item.command)
-    lines.append("```")
-    for item in report:
-        if item.gated:
-            lines.append(f"`{item.repo}` is gated: request access at "
-                         f"https://huggingface.co/{item.repo} before logging in.")
         if not item.repo:
             lines.append("Not found: " + ", ".join(f"`{path}`" for path in item.missing))
     return "\n".join(lines)
@@ -254,7 +266,8 @@ def build_ui(queue, *, python, script, check_weights=True):
             size = _whole("Texture size", texture_size)
             if method == "rebuild":
                 run = webui.create_rebuild_run(
-                    runs_dir, webui.RebuildSettings(faces, size, float(project_back)),
+                    # rebuild_command refuses anything that is not a number from 0 to 1.
+                    runs_dir, webui.RebuildSettings(faces, size, project_back),
                     source, python=python)
             else:
                 run = webui.create_refinish_run(

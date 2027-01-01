@@ -986,6 +986,23 @@ def test_resume_refuses_a_folder_it_cannot_finish_from(tmp_path, present):
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="the generator imports MLX")
+@pytest.mark.parametrize("name", ["", "  "])
+def test_resume_refuses_an_empty_folder_name(tmp_path, name):
+    # What --resume "$FOLDER" passes when the variable is unset. An empty name
+    # is not "no --resume": it must not become a generation either.
+    done = subprocess.run(
+        [sys.executable, str(GENERATE), "--resume", name, "--output", str(tmp_path / "out.glb")],
+        cwd=REPO, env={**os.environ, **_no_weights(tmp_path)},
+        capture_output=True, text=True, timeout=300)
+
+    said = done.stdout + done.stderr
+    assert done.returncode == 2, said
+    assert "--resume" in done.stderr and "empty" in done.stderr
+    assert "Traceback" not in said and "random conditioning" not in said
+    assert not (tmp_path / "out.glb").exists()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the generator imports MLX")
 def test_the_generator_has_no_second_resume_option(tmp_path):
     # Refusing is what --resume does, not something to ask for separately.
     done = subprocess.run(
@@ -1204,6 +1221,7 @@ def test_refinish_drives_the_real_generator_from_saved_checkpoints(tmp_path):
 
 
 def test_missing_weights_are_reported_per_repository_with_a_download_command(tmp_path):
+    from trellmlx import production_model_loader as loader
     from trellmlx.production_model_loader import build_trellis_production_default_checkpoint_paths
 
     paths = build_trellis_production_default_checkpoint_paths(hf_cache_root=tmp_path)
@@ -1214,11 +1232,61 @@ def test_missing_weights_are_reported_per_repository_with_a_download_command(tmp
         "facebook/dinov3-vitl16-pretrain-lvd1689m"}
     assert sorted(path for item in report for path in item.missing) == sorted(paths.values())
     for item in report:
-        assert item.command == f"hf download {item.repo}"
         # Each file is filed under the repository whose cache folder holds it.
         folder = "models--" + item.repo.replace("/", "--")
         assert all(folder in path for path in item.missing)
     assert [item.gated for item in report if "dinov3" in item.repo] == [True]
+
+    # The commands fetch the files the generator loads and no more: the two
+    # TRELLIS repositories hold about 7 GB of other files.
+    commands = {item.repo: item.command.replace("\\\n", " ").split() for item in report}
+    assert commands["microsoft/TRELLIS.2-4B"][:3] == ["hf", "download", "microsoft/TRELLIS.2-4B"]
+    assert sorted(commands["microsoft/TRELLIS.2-4B"][3:]) == sorted(
+        f"ckpts/{name}" for name in loader._TRELLIS_4B_CHECKPOINT_FILES.values())
+    assert commands["microsoft/TRELLIS-image-large"] == [
+        "hf", "download", "microsoft/TRELLIS-image-large", "ckpts/ss_dec_conv3d_16l8_fp16.safetensors"]
+    # DINOv3 is looked for as a whole repository.
+    assert commands["facebook/dinov3-vitl16-pretrain-lvd1689m"] == [
+        "hf", "download", "facebook/dinov3-vitl16-pretrain-lvd1689m"]
+
+    # Every model the generator loads has a size, so the total is never short.
+    assert set(webui._WEIGHT_GIGABYTES) == set(paths)
+    assert sum(item.gigabytes for item in report) == pytest.approx(13.58)
+
+
+def test_the_download_command_names_only_what_is_still_missing(tmp_path):
+    [item] = webui.weights_report(_cached_weights(tmp_path, absent=("shape_flow_hr",)))
+
+    assert item.command == ("hf download microsoft/TRELLIS.2-4B "
+                            "ckpts/slat_flow_img2shape_dit_1_3B_1024_bf16.safetensors")
+
+
+def test_the_notice_logs_in_before_it_downloads(tmp_path):
+    import app
+    from trellmlx.production_model_loader import build_trellis_production_default_checkpoint_paths
+
+    report = webui.weights_report(build_trellis_production_default_checkpoint_paths(
+        hf_cache_root=tmp_path))
+    notice = app._weights_notice(report, report)
+
+    # The gated repository is the last download. Someone who pastes the block
+    # should meet the login, and the access request, before 12 GB of the others.
+    block = notice.index("```bash")
+    assert notice.index("request access at") < block < notice.index("hf auth login")
+    assert notice.index("hf auth login") < notice.index("hf download")
+    assert notice.count("hf auth login") == 1 and notice.count("hf download") == 3
+    assert "about 14 GB" in notice
+
+
+def test_the_notice_asks_for_no_login_when_only_open_weights_are_missing(tmp_path):
+    import app
+
+    report = webui.weights_report(_cached_weights(tmp_path, absent=("shape_flow_hr",)))
+    notice = app._weights_notice(report, [])
+
+    assert "hf auth login" not in notice and "gated" not in notice
+    assert "only 512 runs" in notice and notice.count("hf download") == 1
+    assert "about 2.6 GB" in notice
 
 
 def _cached_weights(cache, absent=()):
@@ -1336,6 +1404,47 @@ def test_the_page_redraws_when_an_older_runs_model_cannot_be_read(tmp_path):
     assert "Done" in healthy[1] and healthy[5] == str(runs / newest["id"] / "output.glb")
     assert "Failed" in blocked[1] and "cannot be read" in blocked[1]
     assert blocked[5] is None
+
+
+@pytest.mark.parametrize("typed", ["inf", "-inf", "1e400", "nan", "512.5", "big", None])
+def test_a_form_value_that_is_not_a_whole_number_is_refused_in_words(typed):
+    import app
+
+    with pytest.raises(ValueError, match="needs a whole number"):
+        app._whole("Texture size", typed)
+
+
+def test_the_page_answers_unusable_numbers_with_a_message(tmp_path):
+    # Texture size takes typed text. Whatever is typed, the answer is a
+    # message on the page, never an exception out of the handler.
+    import gradio as gr
+
+    import app
+
+    runs = tmp_path / "runs"
+    source = tmp_path / "source"
+    _save_sphere(source)
+    preview = webui.PRESETS["preview"]
+    queue = webui.JobQueue(runs, cwd=REPO)
+    try:
+        blocks = app.build_ui(queue, python=sys.executable, script=FAKE, check_weights=False)
+        generate = _callback(blocks, "start_generation")
+        finish = _callback(blocks, "start_finishing")
+        for typed in ("inf", "1e400", "nan"):
+            with pytest.raises(gr.Error, match="Texture size needs a whole number"):
+                generate(str(_image(tmp_path)), None, preview.seed, "512", preview.steps,
+                         preview.target_faces, typed, preview.fill_holes,
+                         preview.repair_exterior, preview.simplify_first, preview.keep_largest,
+                         preview.remove_background, preview.quantize)
+            with pytest.raises(gr.Error, match="Texture size needs a whole number"):
+                finish(str(source), "refinish", 1000, typed, False, True, True, False, 0)
+        for slid in (None, "far", float("inf")):
+            with pytest.raises(gr.Error, match="Project back"):
+                finish(str(source), "rebuild", 1000, 512, False, True, True, False, slid)
+    finally:
+        queue.close()
+
+    assert webui.list_runs(runs) == []
 
 
 def test_only_cascade_runs_wait_for_the_high_resolution_shape_weights(tmp_path, monkeypatch):

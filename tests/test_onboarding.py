@@ -23,10 +23,28 @@ def test_the_web_page_needs_no_extra_install():
     project = tomllib.loads(Path("pyproject.toml").read_text())["project"]
 
     # `python app.py` follows the quick start's one install command.
-    assert any(re.match(r"gradio\b", item) for item in project["dependencies"])
+    [gradio] = [item for item in project["dependencies"] if re.match(r"gradio\b", item)]
     assert "ui" not in project.get("optional-dependencies", {})
     assert "[ui]" not in Path("README.md").read_text()
     assert "[ui]" not in Path("app.py").read_text()
+
+    # Every install now resolves Gradio, so the page's major version is held:
+    # app.py is written against Gradio 6.
+    from packaging.requirements import Requirement
+
+    allowed = Requirement(gradio).specifier
+    assert "6.34.0" in allowed and "7.0.0" not in allowed
+
+
+def test_readme_downloads_the_files_the_generator_loads():
+    from trellmlx import production_model_loader as loader
+
+    text = Path("README.md").read_text()
+
+    # The two TRELLIS repositories hold about 7 GB the generator never opens.
+    for name in (*loader._TRELLIS_4B_CHECKPOINT_FILES.values(),
+                 *loader._TRELLIS_IMAGE_LARGE_CHECKPOINT_FILES.values()):
+        assert f"ckpts/{name}" in text
 
 
 def test_readme_local_image_links_exist():

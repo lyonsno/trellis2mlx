@@ -43,12 +43,18 @@ uv pip install -e .
 # https://huggingface.co/facebook/dinov3-vitl16-pretrain-lvd1689m
 hf auth login
 
-hf download microsoft/TRELLIS.2-4B
-hf download microsoft/TRELLIS-image-large
+hf download microsoft/TRELLIS.2-4B \
+  ckpts/ss_flow_img_dit_1_3B_64_bf16.safetensors \
+  ckpts/slat_flow_img2shape_dit_1_3B_512_bf16.safetensors \
+  ckpts/slat_flow_img2shape_dit_1_3B_1024_bf16.safetensors \
+  ckpts/shape_dec_next_dc_f16c32_fp16.safetensors \
+  ckpts/slat_flow_imgshape2tex_dit_1_3B_512_bf16.safetensors \
+  ckpts/tex_dec_next_dc_f16c32_fp16.safetensors
+hf download microsoft/TRELLIS-image-large ckpts/ss_dec_conv3d_16l8_fp16.safetensors
 hf download facebook/dinov3-vitl16-pretrain-lvd1689m
 ```
 
-The three downloads come to about 21 GB. The first run that removes an image's background fetches one more model by itself, about 176 MB.
+The three downloads come to about 14 GB. They name the files the generator loads, which is about 7 GB less than the whole repositories. The first run that removes an image's background fetches one more model by itself, about 176 MB.
 
 ### In your browser
 

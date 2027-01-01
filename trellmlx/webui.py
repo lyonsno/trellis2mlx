@@ -735,10 +735,26 @@ class MissingWeights:
     repo: str
     missing: tuple[str, ...]
     gated: bool = False
+    gigabytes: float = 0.0
 
     @property
     def command(self) -> str:
-        return f"hf download {self.repo}"
+        """The download that fetches what is missing and no more.
+
+        The two TRELLIS repositories hold about 7 GB of files generate.py never
+        opens. A path that names no file inside the repository, as the DINOv3
+        folder does, asks for the whole repository.
+        """
+        folder = "models--" + self.repo.replace("/", "--")
+        files = []
+        for path in self.missing:
+            parts = Path(path).parts
+            # <cache>/<folder>/snapshots/<revision>/<the file's name in the repository>
+            inside = parts[parts.index(folder) + 3:] if folder in parts else ()
+            if not inside:
+                return f"hf download {self.repo}"
+            files.append("/".join(inside))
+        return (" \\\n  " if len(files) > 1 else " ").join([f"hf download {self.repo}", *files])
 
 
 _WEIGHT_REPOS = (
@@ -746,6 +762,18 @@ _WEIGHT_REPOS = (
     ("microsoft/TRELLIS-image-large", False),
     ("facebook/dinov3-vitl16-pretrain-lvd1689m", True),
 )
+
+# What each model's download weighs, in GB, so the page can say how much is left.
+_WEIGHT_GIGABYTES = {
+    "dinov3_image_encoder": 1.21,
+    "sparse_structure_flow": 2.58,
+    "sparse_structure_decoder": 0.15,
+    "shape_flow_lr": 2.58,
+    "shape_flow_hr": 2.58,
+    "shape_decoder": 0.95,
+    "texture_flow": 2.58,
+    "texture_decoder": 0.95,
+}
 
 
 def _has_weights(path: Path) -> bool:
@@ -770,6 +798,7 @@ def weights_report(paths: Mapping[str, str] | None = None, *,
         from .production_model_loader import build_trellis_production_default_checkpoint_paths
 
         paths = build_trellis_production_default_checkpoint_paths()
+    weighs = {path: _WEIGHT_GIGABYTES.get(role, 0.0) for role, path in paths.items()}
     absent = sorted(path for role, path in paths.items()
                     if (cascade or role not in CASCADE_ONLY_WEIGHTS)
                     and not _has_weights(Path(path)))
@@ -779,7 +808,7 @@ def weights_report(paths: Mapping[str, str] | None = None, *,
         mine = tuple(path for path in absent if folder in Path(path).parts)
         absent = [path for path in absent if path not in mine]
         if mine:
-            report.append(MissingWeights(repo, mine, gated))
+            report.append(MissingWeights(repo, mine, gated, sum(weighs[path] for path in mine)))
     if absent:
         report.append(MissingWeights("", tuple(absent)))
     return report

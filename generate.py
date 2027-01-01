@@ -1623,6 +1623,10 @@ def main():
                         help="RASI inner optimization steps (default: 0 = RASI disabled). "
                              "Set >0 to enable RASI source anchoring.")
     args = parser.parse_args()
+    if args.resume is not None and not args.resume.strip():
+        # What --resume "$FOLDER" passes when the variable is unset. Treated as
+        # no --resume, it would become a fresh generation.
+        parser.error("--resume needs a folder; the name it was given is empty")
     if args.no_hole_fill and args.reference_cleanup:
         parser.error("--no-hole-fill changes --reference-cleanup; use the local cleanup route")
     os.environ["TRELLIS2MLX_QK_NORM_BACKEND"] = args.qk_norm_backend
