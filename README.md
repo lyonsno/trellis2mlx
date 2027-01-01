@@ -62,7 +62,7 @@ The three downloads come to about 14 GB. They name the files the generator loads
 python app.py
 ```
 
-Open the address it prints, normally `http://127.0.0.1:7860`. Add an image or pick the example shoe, choose **Preview** or **Detailed**, and press **Generate**. If model weights are missing, the page names the download command for each and notices by itself when they arrive. [More about the page](#web-interface).
+Open the address it prints, normally `http://127.0.0.1:7860`. Add an image or pick the example shoe, choose **Preview** or **Detailed**, and press **Generate**. If model weights are missing, the page says which and has a button that downloads them, so you can skip the `hf download` commands above. Access to DINOv3 and `hf auth login` stay steps you do yourself. [More about the page](#web-interface).
 
 ### From the command line
 
@@ -100,6 +100,8 @@ Match the camera, triangle target and texture size. The preview displays both si
 `python app.py` ([install and start](#in-your-browser)) drives the same commands this README describes. **Preview** is the eight-step command above and **Detailed** is the 768 recipe below; **Settings** holds the other controls. The page shows which stage a run has reached, its log, the finished model in a 3D viewer and a download button. The **Refinish** tab changes the face count or texture size of a finished run, or rebuilds its surface, without running the models again. It starts from the settings that run was made with, so two finishes of one run differ only in what you change. A rebuild makes its own surface: it takes the face target and texture size and has no cleanup switches. A finished model's own face count is shown beside the target it was given; the two often differ.
 
 Runs go one at a time, each as its own process: memory is returned when a run ends, and **Stop** ends one straight away. Every run keeps its image, exact command, log, checkpoints and GLB in `runs/<time>-<name>/`, so anything started in the page can be repeated or continued from a terminal. If the app is closed with Ctrl-C, the run in progress stops with it. If the app is killed outright, that run carries on by itself and keeps the runs folder; the app will not start there again until it ends.
+
+**Download missing weights** runs the `hf download` commands above for whatever is not there yet, one run per repository, in the same queue and with the same log and **Stop**. It uses the login `hf` already has; the page never asks for a token. Without access to DINOv3 that one download fails and the other weights still arrive: request access, run `hf auth login`, and press the button again. Generating becomes possible as soon as the files are there, with no reload.
 
 `python app.py --help` lists the options. The page is served to this Mac only and is never given a public share link. `--host 0.0.0.0` makes it reachable by anyone on your network, with no password: they can start runs, read everything in the runs folder and point **Refinish** at folders on this Mac.
 

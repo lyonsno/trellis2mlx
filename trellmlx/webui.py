@@ -2,8 +2,9 @@
 
 The interface is a view over the command line. Each run is a folder holding
 its input image, the exact command, a log, checkpoints and the GLB, so a run
-started in the browser can be repeated or continued from a terminal. Nothing
-here imports MLX or Gradio: generation happens in a child process, which
+started in the browser can be repeated or continued from a terminal. A
+download of missing model weights is a run too, with a command and a log.
+Nothing here imports MLX or Gradio: generation happens in a child process, which
 returns its memory when it exits and cannot take the interface down with it.
 """
 from __future__ import annotations
@@ -15,6 +16,7 @@ import itertools
 import json
 import math
 import os
+import re
 import shutil
 import signal
 import struct
@@ -29,7 +31,8 @@ from typing import Collection, Iterable, Mapping, Sequence
 __all__ = [
     "FinishSettings", "GenerateSettings", "JobQueue", "MissingWeights", "PRESETS",
     "RUN_SCHEMA", "RebuildSettings", "RunsFolderBusy", "can_refinish",
-    "create_generate_run", "create_rebuild_run", "create_refinish_run", "finish_recipe",
+    "create_download_run", "create_generate_run", "create_rebuild_run", "create_refinish_run",
+    "downloads_to_offer", "find_hf", "finish_recipe",
     "generate_command", "glb_faces", "glb_problem", "list_runs", "memory_gib", "read_log",
     "read_manifest", "rebuild_command", "refinish_command", "refinish_sources",
     "replace", "requested_faces", "run_status", "stage_progress", "unsaved_warning",
@@ -40,7 +43,7 @@ RUN_SCHEMA = "trellis2mlx.ui_run.v1"
 OUTPUT_NAME = "output.glb"
 CHECKPOINTS_NAME = "checkpoints"
 LOG_NAME = "log.txt"
-KINDS = ("generate", "refinish", "rebuild")
+KINDS = ("generate", "refinish", "rebuild", "download")
 RECORDED_STATES = ("queued", "running", "finished", "cancelled", "interrupted")
 SINGLE_PASS = 512  # the resolution generate.py --no-cascade runs at
 
@@ -305,7 +308,7 @@ def _create_run(run_dir: Path, kind: str, settings, command: list[str], **extra)
         "schema": RUN_SCHEMA, "id": run_dir.name, "kind": kind,
         "created_at": _now(), "created_ns": time.time_ns(), **extra,
         "settings": asdict(settings), "command": command,
-        "output": OUTPUT_NAME, "status": "queued",
+        "output": None if kind == "download" else OUTPUT_NAME, "status": "queued",
     }
     write_manifest(run_dir, manifest)
     return manifest
@@ -353,6 +356,19 @@ def create_rebuild_run(runs_dir, settings: RebuildSettings, source, *, python) -
     return _create_run(run_dir, "rebuild", settings, command, preset=None, source=str(source))
 
 
+def create_download_run(runs_dir, weights: MissingWeights, *, hf) -> dict:
+    """Make a run folder that downloads what one repository is missing.
+
+    The command carries no token and the page never asks for one: ``hf`` uses
+    the login it already has, and says so in the log when it needs one.
+    """
+    if not weights.repo:
+        raise ValueError("These weights belong to no known repository to download from.")
+    run_dir = _new_run_dir(runs_dir, f"download-{weights.repo.rsplit('/', 1)[-1]}")
+    return _create_run(run_dir, "download", weights, [str(hf), *weights.arguments],
+                       preset=None, source=weights.repo)
+
+
 def _newest_first(runs: Iterable[dict]) -> list[dict]:
     return sorted(runs, key=lambda run: (run.get("created_ns", 0), run["id"]), reverse=True)
 
@@ -373,6 +389,10 @@ def refinish_sources(runs_dir) -> list[dict]:
             if can_refinish(root / run["id"] / CHECKPOINTS_NAME)]
 
 
+# What hf writes around its progress bars: colours and cursor movements.
+_TERMINAL_CODES = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
 def read_log(run_dir, tail_bytes: int | None = None) -> str:
     """The run's combined output. ``tail_bytes`` reads only the end, for display."""
     path = Path(run_dir) / LOG_NAME
@@ -383,7 +403,8 @@ def read_log(run_dir, tail_bytes: int | None = None) -> str:
             data = log.read()
     except OSError:
         return ""
-    return data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    text = _TERMINAL_CODES.sub("", data.decode("utf-8", errors="replace"))
+    return re.sub(r"\r\n|\n\r|\r", "\n", text)
 
 
 # --- Status ------------------------------------------------------------------
@@ -466,7 +487,8 @@ def run_status(manifest: Mapping, run_dir, live: Collection[str]) -> tuple[str, 
     ``live`` holds the ids the current job queue owns. A run recorded as queued
     or running that no queue owns was cut off, and says so. A finished run
     succeeded only if its process exited 0 and the GLB in its own folder can
-    be opened: generate.py exits 0 after an empty mesh.
+    be opened: generate.py exits 0 after an empty mesh. A download makes no
+    GLB; whether the weights are all there is weights_report()'s to say.
     """
     run_dir = Path(run_dir)
     glb = run_dir / OUTPUT_NAME
@@ -494,6 +516,8 @@ def run_status(manifest: Mapping, run_dir, live: Collection[str]) -> tuple[str, 
             return "failed", f"The run did not start: {manifest.get('error') or 'no reason was recorded.'}"
         if code != 0:
             return "failed", _exit_detail(code)
+        if manifest.get("kind") == "download":
+            return "succeeded", "The download finished."
         problem = glb_problem(glb)
         if problem:
             return "failed", f"The process exited normally but {problem}."
@@ -678,13 +702,18 @@ class JobQueue:
         job, run_dir = self._jobs[run_id], self.runs_dir / run_id
         log = None
         try:
-            if job["kind"] != "generate":
+            if job["kind"] in ("refinish", "rebuild"):
                 # The saved run may have been moved or emptied while this one
                 # waited. The generator refuses such a folder too.
                 _finishable(job["source"])
+            env = self._env
+            if job["kind"] == "download":
+                # Writing to a file, hf otherwise counts finished files and not
+                # bytes, and a 2.6 GB file looks stuck until it is done.
+                env = {**env, "TQDM_POSITION": "-1"}
             log = open(run_dir / LOG_NAME, "ab")
             process = subprocess.Popen(
-                job["command"], cwd=self._cwd, env=self._env, stdout=log,
+                job["command"], cwd=self._cwd, env=env, stdout=log,
                 stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                 pass_fds=(self._lock_file.fileno(),))  # the generator shares the folder lock
         except (OSError, ValueError) as error:
@@ -738,8 +767,8 @@ class MissingWeights:
     gigabytes: float = 0.0
 
     @property
-    def command(self) -> str:
-        """The download that fetches what is missing and no more.
+    def arguments(self) -> tuple[str, ...]:
+        """What to give ``hf`` to fetch what is missing and no more.
 
         The two TRELLIS repositories hold about 7 GB of files generate.py never
         opens. A path that names no file inside the repository, as the DINOv3
@@ -752,9 +781,15 @@ class MissingWeights:
             # <cache>/<folder>/snapshots/<revision>/<the file's name in the repository>
             inside = parts[parts.index(folder) + 3:] if folder in parts else ()
             if not inside:
-                return f"hf download {self.repo}"
+                return "download", self.repo
             files.append("/".join(inside))
-        return (" \\\n  " if len(files) > 1 else " ").join([f"hf download {self.repo}", *files])
+        return ("download", self.repo, *files)
+
+    @property
+    def command(self) -> str:
+        """The same download as a person would type it."""
+        _, repo, *files = self.arguments
+        return (" \\\n  " if len(files) > 1 else " ").join([f"hf download {repo}", *files])
 
 
 _WEIGHT_REPOS = (
@@ -812,6 +847,19 @@ def weights_report(paths: Mapping[str, str] | None = None, *,
     if absent:
         report.append(MissingWeights("", tuple(absent)))
     return report
+
+
+def downloads_to_offer(report: Iterable[MissingWeights], runs: Iterable[Mapping],
+                       live: Collection[str]) -> list[MissingWeights]:
+    """The part of ``report`` that no queued or running download is fetching already."""
+    fetching = {run["source"] for run in runs if run["kind"] == "download" and run["id"] in live}
+    return [item for item in report if item.repo and item.repo not in fetching]
+
+
+def find_hf(python) -> str:
+    """The ``hf`` installed beside ``python``, else the one on PATH."""
+    beside = str(Path(python).parent)
+    return shutil.which("hf", path=beside) or shutil.which("hf") or "hf"
 
 
 def memory_gib() -> float:

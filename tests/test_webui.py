@@ -25,6 +25,7 @@ from trellmlx import webui
 REPO = Path(__file__).resolve().parents[1]
 GENERATE = REPO / "generate.py"
 FAKE = REPO / "tests" / "fixtures" / "fake_generate.py"
+FAKE_HF = REPO / "tests" / "fixtures" / "fake_hf.py"
 
 
 class _Parsed(Exception):
@@ -1323,6 +1324,188 @@ def test_a_512_run_does_not_wait_for_the_high_resolution_shape_weights(tmp_path)
 def test_a_512_run_still_waits_for_every_weight_it_loads(tmp_path, role):
     paths = _cached_weights(tmp_path, absent=(role,))
     assert [item.missing for item in webui.weights_report(paths, cascade=False)] == [(paths[role],)]
+
+
+# --- Downloading weights from the page ----------------------------------------
+
+
+class _DownloadPage:
+    """The page on an empty Hub cache, with a stand-in ``hf`` to download with."""
+
+    def __init__(self, tmp_path, monkeypatch, **env):
+        import app
+        from trellmlx import production_model_loader as loader
+
+        self.runs, self.cache = tmp_path / "runs", tmp_path / "hub"
+        self.trace, self.image = tmp_path / "hf-calls.txt", str(_image(tmp_path))
+        # The loader and hf take the cache from the same setting. The loader
+        # read it when it was imported, before this test had a cache.
+        monkeypatch.setattr(loader, "HF_CACHE_ROOT", self.cache)
+        hf = tmp_path / "bin" / "hf"
+        hf.parent.mkdir()
+        hf.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{FAKE_HF}" "$@"\n')
+        hf.chmod(0o755)
+        self.queue = webui.JobQueue(self.runs, cwd=REPO, env={
+            "HF_HUB_CACHE": str(self.cache), "FAKE_HF_TRACE": str(self.trace), **env})
+        blocks = app.build_ui(self.queue, python=sys.executable, script=FAKE, hf=hf)
+        self.refresh = _callback(blocks, "refresh")
+        self.press = _callback(blocks, "start_download")
+        self.generate = _callback(blocks, "start_generation")
+
+    def drawn(self, selected=None):
+        # refresh returns: run list, status, stages, log, command, model, GLB button,
+        # stop button, saved runs, notice, seen, download button
+        found = self.refresh(selected, {})
+        return {"status": found[1], "log": found[3], "stop": found[7], "notice": found[9],
+                "button": found[11]}
+
+    def downloads(self):
+        """Download runs, in the order they were queued."""
+        return [run for run in reversed(self.queue.runs()) if run["kind"] == "download"]
+
+    def settle(self):
+        _until(lambda: self.queue.live() == frozenset())
+        return {run["source"]: _status(self.runs, self.queue, run["id"])[0]
+                for run in self.downloads()}
+
+    def calls(self):
+        return [json.loads(line) for line in self.trace.read_text().splitlines()]
+
+
+@pytest.fixture
+def download_page(tmp_path, monkeypatch):
+    pages = []
+
+    def open_page(**env):
+        pages.append(_DownloadPage(tmp_path, monkeypatch, **env))
+        return pages[-1]
+
+    yield open_page
+    for page in pages:
+        page.queue.close()
+
+
+OPEN_WEIGHTS = ["microsoft/TRELLIS.2-4B", "microsoft/TRELLIS-image-large"]
+DINOV3 = "facebook/dinov3-vitl16-pretrain-lvd1689m"
+
+
+def test_one_press_downloads_what_is_missing_and_a_preview_can_start(download_page):
+    page = download_page(FAKE_HF_LOGIN="1")
+    commands = [item.command.replace("\\\n", " ").split() for item in webui.weights_report()]
+    before = page.drawn()
+    page.press()
+    settled = page.settle()
+    after = page.drawn()
+    preview = webui.PRESETS["preview"]
+    page.generate(page.image, None, preview.seed, "512", preview.steps, preview.target_faces,
+                  preview.texture_size, preview.fill_holes, preview.repair_exterior,
+                  preview.simplify_first, preview.keep_largest, preview.remove_background,
+                  preview.quantize)
+    newest = page.queue.runs()[0]
+
+    assert before["button"]["visible"] and before["button"]["interactive"]
+    assert "about 14 GB" in before["button"]["value"]
+    assert settled == dict.fromkeys([*OPEN_WEIGHTS, DINOV3], "succeeded")
+    # What ran is what the notice tells a person to type.
+    assert [["hf", *call] for call in page.calls()] == commands
+    assert after["notice"]["visible"] is False and after["button"]["visible"] is False
+    assert newest["kind"] == "generate"
+    assert _wait(page.runs, page.queue, newest["id"], {"succeeded", "failed"})[0] == "succeeded"
+
+
+def test_without_a_login_the_open_weights_arrive_and_the_page_explains_the_rest(download_page):
+    page = download_page()
+    page.press()
+    settled = page.settle()
+    refused = page.downloads()[-1]
+    drawn = page.drawn(refused["id"])
+    page.press()
+    again = page.settle()
+
+    assert settled == {**dict.fromkeys(OPEN_WEIGHTS, "succeeded"), DINOV3: "failed"}
+    assert "Access denied" in drawn["status"] and "requires approval" in drawn["status"]
+    notice = drawn["notice"]["value"]
+    assert f"https://huggingface.co/{DINOV3}" in notice and "hf auth login" in notice
+    assert not any(repo in notice for repo in OPEN_WEIGHTS)
+    assert drawn["button"]["interactive"] and "1.2 GB" in drawn["button"]["value"]
+    # Pressing again after logging in asks for what is still missing and no more.
+    assert [call[1] for call in page.calls()] == [*OPEN_WEIGHTS, DINOV3, DINOV3]
+    assert again[DINOV3] == "failed"
+
+
+def test_a_second_press_does_not_queue_the_same_download_twice(download_page):
+    page = download_page(FAKE_HF_DELAY="30")
+    page.press()
+    _until(lambda: page.downloads()[0]["status"] == "running")
+    page.press()
+
+    assert [run["source"] for run in page.downloads()] == [*OPEN_WEIGHTS, DINOV3]
+    button = page.drawn()["button"]
+    assert button["visible"] and not button["interactive"] and "Downloading" in button["value"]
+
+
+def test_a_download_shows_its_progress_and_can_be_stopped_and_started_again(download_page):
+    page = download_page(FAKE_HF_DELAY="30")
+    page.press()
+    first = page.downloads()[0]
+    _until(lambda: "10.5MB" in page.drawn(first["id"])["log"])
+    drawn = page.drawn(first["id"])
+    pid = page.downloads()[0]["pid"]
+    for run in reversed(page.downloads()):
+        assert page.queue.cancel(run["id"])
+    settled = page.settle()
+
+    # The log is further down the page, so its newest line is beside the status.
+    assert drawn["stop"]["visible"] and "Running" in drawn["status"]
+    assert "Downloading bytes: 10.5MB" in drawn["status"]
+    assert set(settled.values()) == {"cancelled"} and not _alive(pid)
+    assert page.drawn()["button"]["interactive"]
+
+
+def test_a_download_leaves_no_token_in_the_runs_folder(download_page):
+    page = download_page(FAKE_HF_LOGIN="1", HF_TOKEN="hf_not_a_real_token")
+    page.press()
+    page.settle()
+
+    written = [path.read_bytes() for path in page.runs.rglob("*") if path.is_file()]
+    assert any(b"Downloaded" in data for data in written)
+    assert not any(b"hf_not_a_real_token" in data for data in written)
+
+
+def test_weights_outside_a_known_repository_are_not_offered_as_a_download(tmp_path):
+    stray = webui.MissingWeights("", ("/models/custom.safetensors",))
+
+    assert webui.downloads_to_offer([stray], [], frozenset()) == []
+    with pytest.raises(ValueError, match="repository"):
+        webui.create_download_run(tmp_path / "runs", stray, hf="hf")
+    assert not (tmp_path / "runs").exists()
+
+
+def test_a_download_uses_the_hf_installed_beside_the_page(tmp_path, monkeypatch):
+    # "python app.py" works without the environment being activated, and a
+    # different hf, or none, may be first on PATH.
+    for place in ("elsewhere", "venv"):
+        (tmp_path / place).mkdir()
+        (tmp_path / place / "hf").write_text("#!/bin/sh\n")
+        (tmp_path / place / "hf").chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path / "elsewhere"))
+
+    assert webui.find_hf(tmp_path / "venv" / "python") == str(tmp_path / "venv" / "hf")
+    assert webui.find_hf(tmp_path / "empty" / "python") == str(tmp_path / "elsewhere" / "hf")
+    monkeypatch.setenv("PATH", "")
+    assert webui.find_hf(tmp_path / "empty" / "python") == "hf"
+
+
+def test_the_log_is_shown_without_terminal_codes(tmp_path):
+    # Written by hf 1.x to a log file with its progress bars on.
+    (tmp_path / "log.txt").write_bytes(
+        b"\n\rDownloading bytes: 10.5MB            \x1b[A"
+        b"\n\rDownloading bytes: 30.5MB            \x1b[A"
+        b"\x1b[32m\xe2\x9c\x93 Downloaded\x1b[0m\n  path: /cache\n")
+
+    lines = [line.rstrip() for line in webui.read_log(tmp_path).splitlines()]
+    assert lines == ["", "Downloading bytes: 10.5MB", "Downloading bytes: 30.5MB            ✓ Downloaded",
+                     "  path: /cache"]
 
 
 def test_memory_is_reported_in_gib():

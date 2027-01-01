@@ -113,13 +113,16 @@ def _weights_notice(report, preview_report):
         lines[0] += f" The downloads come to about {_download_size(total)}."
     gated = [item.repo for item in report if item.gated]
     for repo in gated:
-        lines += ["", f"`{repo}` is gated: request access at https://huggingface.co/{repo} "
-                      "before you log in."]
+        lines += ["", f"`{repo}` is gated and takes two steps by hand: request access at "
+                      f"https://huggingface.co/{repo}, then log in from a terminal with the "
+                      "first command below. This page never asks for your login; its downloads "
+                      "use the one you give `hf`."]
     commands = [item.command for item in report if item.repo]
     if commands:
         # The login comes first. After the other downloads, a paste of the
         # whole block would stop at it with most of the waiting already done.
-        lines += ["", "In a terminal:", "", "```bash",
+        lines += ["", "The button below downloads what is missing. The same from a terminal:",
+                  "", "```bash",
                   *(["hf auth login"] if gated else []), *commands, "```"]
     for item in report:
         if not item.repo:
@@ -127,8 +130,8 @@ def _weights_notice(report, preview_report):
     return "\n".join(lines)
 
 
-def build_ui(queue, *, python, script, check_weights=True):
-    """The page, bound to one job queue and the generator it launches."""
+def build_ui(queue, *, python, script, hf="hf", check_weights=True):
+    """The page, bound to one job queue and the generator and ``hf`` it launches."""
     runs_dir = queue.runs_dir
     weights_report = webui.weights_report if check_weights else (lambda cascade=True: [])
 
@@ -157,7 +160,18 @@ def build_ui(queue, *, python, script, check_weights=True):
         if sources != seen.get("sources"):
             seen["sources"] = sources
             source_update = gr.update(choices=sources)
-        notice = _weights_notice(weights_report(), weights_report(cascade=False))
+        report = weights_report()
+        offered = webui.downloads_to_offer(report, runs.values(), live)
+        fetch = (any(item.repo for item in report), sum(item.gigabytes for item in offered),
+                 bool(offered))
+        fetch_update = gr.skip()
+        if fetch != seen.get("fetch"):
+            seen["fetch"] = fetch
+            fetch_update = gr.update(
+                visible=fetch[0], interactive=fetch[2],
+                value=f"Download missing weights (about {_download_size(fetch[1])})" if offered
+                else "Downloading the missing weights")
+        notice = _weights_notice(report, weights_report(cascade=False))
         notice_update = gr.skip()
         if notice != seen.get("notice"):
             seen["notice"] = notice
@@ -189,6 +203,11 @@ def build_ui(queue, *, python, script, check_weights=True):
                                     if part)
             elif status == "running":
                 detail = ""
+                if manifest["kind"] == "download":
+                    # It has no stages to show, and the log is further down the page.
+                    lines = webui.read_log(run_dir, LOG_TAIL_BYTES).split("\n")
+                    newest = next((line.strip() for line in reversed(lines) if line.strip()), "")
+                    detail = f"~~~~text\n{newest}\n~~~~" if newest else ""
             elif status in ("failed", "interrupted"):
                 # The full log is further down the page; its end is usually the reason.
                 last = "\n".join(webui.read_log(run_dir, LOG_TAIL_BYTES).splitlines()[-FAILURE_LINES:])
@@ -218,7 +237,7 @@ def build_ui(queue, *, python, script, check_weights=True):
             viewer_update = path
             download_update = gr.update(value=path, visible=path is not None)
         return (run_update, *panel, viewer_update, download_update,
-                gr.update(visible=stoppable), source_update, notice_update, seen)
+                gr.update(visible=stoppable), source_update, notice_update, seen, fetch_update)
 
     def apply_preset(name):
         settings = webui.PRESETS[name]
@@ -256,6 +275,19 @@ def build_ui(queue, *, python, script, check_weights=True):
             raise gr.Error(str(error), print_exception=False) from None
         gr.Info(f"Queued {run['id']}.", duration=4)
         return gr.update(choices=run_choices(queue.runs(), queue.live()), value=run["id"])
+
+    def start_download():
+        """Queue one run per repository that is missing something."""
+        live = queue.live()  # before the report, so a download that ends here is not repeated
+        offered = webui.downloads_to_offer(weights_report(), queue.runs(), live)
+        if not offered:
+            gr.Info("Nothing is left to download that isn't already on its way.", duration=4)
+            return gr.skip()
+        made = [webui.create_download_run(runs_dir, item, hf=hf) for item in offered]
+        for run in made:
+            queue.submit(run)
+        gr.Info(f"Queued {len(made)} download{'s' if len(made) > 1 else ''}.", duration=4)
+        return gr.update(choices=run_choices(queue.runs(), queue.live()), value=made[0]["id"])
 
     def start_finishing(source, method, target_faces, texture_size, fill_holes, repair_exterior,
                         simplify_first, keep_largest, project_back):
@@ -323,6 +355,7 @@ def build_ui(queue, *, python, script, check_weights=True):
         gr.Markdown("# trellis2mlx\nTurn an image into a textured 3D model on this Mac. "
                     f"Runs are kept in `{runs_dir}`.")
         notice = gr.Markdown(visible=False)
+        fetch_button = gr.Button("Download missing weights", variant="primary", visible=False)
         seen = gr.State({})
         with gr.Row():
             with gr.Column(scale=4, min_width=340):
@@ -422,7 +455,7 @@ def build_ui(queue, *, python, script, check_weights=True):
         timer = gr.Timer(2)
 
         panel = [run, status, stages, log, command, viewer, download, stop_button, source,
-                 notice, seen]
+                 notice, seen, fetch_button]
         quiet = dict(show_progress="hidden")
 
         def redraw(listen):
@@ -442,6 +475,7 @@ def build_ui(queue, *, python, script, check_weights=True):
             """Redraw for a run that was just queued, and bring its status into view."""
             redraw(click.success).then(None, None, None, js=SHOW_RUN, **quiet)
 
+        queued(fetch_button.click(start_download, None, run, **quiet))
         queued(generate.click(
             start_generation,
             [image, more_views, seed, mode, steps, target_faces, texture_size, fill_holes,
@@ -496,6 +530,7 @@ def main():
     script = args.generate_script.resolve()
     # Only the real generator needs the TRELLIS weights.
     blocks = build_ui(queue, python=sys.executable, script=script,
+                      hf=webui.find_hf(sys.executable),
                       check_weights=script == (REPO / "generate.py").resolve())
     blocks.launch(**launch_options(host=args.host, port=args.port, open_browser=args.open,
                                    runs_dir=queue.runs_dir))
