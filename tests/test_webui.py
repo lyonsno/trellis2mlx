@@ -1483,6 +1483,22 @@ def test_stopping_a_download_leaves_a_queued_generation_alone(download_page):
     assert _status(page.runs, page.queue, waiting["id"])[0] == "succeeded"
 
 
+def test_stopping_a_download_cut_off_earlier_leaves_the_live_ones_alone(download_page):
+    page = download_page(FAKE_HF_DELAY="30")
+    # Left behind by an app that was killed: its record says running for good.
+    dead = webui.create_download_run(page.runs, webui.weights_report()[0], hf="hf")
+    webui.write_manifest(page.runs / dead["id"],
+                         {**dead, "status": "running", "started_at": dead["created_at"]})
+    page.press()
+    live = page.queue.live()
+    page.stop(dead["id"])
+    untouched = page.queue.live()
+    page.stop(next(run["id"] for run in page.downloads() if run["id"] in live))
+
+    assert len(live) == 3 and untouched == live
+    _until(lambda: page.queue.live() == frozenset())
+
+
 def test_the_page_follows_the_downloads_one_press_started(download_page):
     page = download_page(FAKE_HF_DELAY="1")
     selected, seen, shown = page.press()["value"], {}, []

@@ -361,8 +361,9 @@ def build_ui(queue, *, python, script, hf="hf", check_weights=True):
 
     def stop(selected):
         """Stop the selected run. For a download, stop the others with it."""
+        live = queue.live()  # a run cut off by a killed app still reads as running
         downloads = [run for run in queue.runs()
-                     if run["kind"] == "download" and run["status"] in ("queued", "running")]
+                     if run["kind"] == "download" and run["id"] in live]
         if selected in [run["id"] for run in downloads]:
             # The running one goes last, so that no waiting one starts in its place.
             downloads.sort(key=lambda run: run["status"] == "running")
@@ -370,7 +371,7 @@ def build_ui(queue, *, python, script, hf="hf", check_weights=True):
         else:
             stopped = [queue.cancel(selected)] if selected else []
         if any(stopped):
-            gr.Info("Stopping the downloads." if downloads and len(stopped) > 1
+            gr.Info("Stopping the downloads." if sum(stopped) > 1
                     else "Stopping the run.", duration=4)
         else:
             gr.Warning("That run is not running.", duration=4)
