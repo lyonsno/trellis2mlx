@@ -27,11 +27,13 @@ These earlier GLBs were rendered in Kaminos without geometry retouching. [Settin
 
 ![A 512 warrior, a close view of both lantern wires and the back of the fur cloak. All three views use the same textured GLB.](assets/examples/warrior-14k-textured.png)
 
+[Compare the previous Preview with the new default](docs/after-your-first-preview.md#what-changes-in-preview). On a second seed, the same 100K request produced **473,927 triangles with Direct and 95,123 with Rebuild**.
+
 [See the geometry beside the earlier 29,976-triangle result and the full surface](docs/after-your-first-preview.md#how-low-can-you-go). Rebuilding costs time and memory. At a 200K target on an M4 Max, the new reduction took about **21 seconds longer** than the earlier rebuild on this warrior. [Timings and tradeoffs](#runtime-and-memory).
 
 ## Quick start
 
-You need an Apple Silicon Mac, Python 3.11 or newer, [uv](https://docs.astral.sh/uv/) and Apple’s Command Line Tools. Run `xcode-select --install` if the tools are missing. The first rebuild compiles two small native libraries locally. High-resolution objects can use tens of gigabytes of memory. Start with Preview.
+You need an Apple Silicon Mac, Python 3.11 or newer, [uv](https://docs.astral.sh/uv/) and Apple’s Command Line Tools. Run `xcode-select --install` if the tools are missing. The first rebuild compiles two small native libraries locally. Start with Preview. Even at 512, a detailed subject can use tens of gigabytes of memory. See [runtime and memory](#runtime-and-memory) before a large run.
 
 ```bash
 git clone https://github.com/lyonsno/trellis2mlx.git
@@ -154,6 +156,8 @@ Parallel edge collapses can undershoot the target. On Direct, filling can also a
 
 ## Runtime and memory
 
+The [warrior Preview](docs/after-your-first-preview.md#what-changes-in-preview) took **5m18s** from a background-removed image to a textured GLB on an M4 Max with 128 GB of unified memory. Peak process footprint was **44.3 GiB** and peak resident size was **16.1 GiB**. These are different measurements. This 512 prediction started with 12 million triangles. The final 100K target controls export detail, so lowering it alone may do little for peak memory.
+
 On an M4 Max, a 512 warrior from an RGBA image to a textured GLB took **8m45s** with Rebuild at 12 steps, seed 80301, no cascade, a 200K target and 1K maps. It exported 198,543 triangles. An earlier build of the weighted finisher took **1m08s** to finish saved predictions and exported 197,951 triangles. The two runs used different MLX versions. Times include process startup and exclude queueing. They are single observations.
 
 With predictions already saved, the 768 warrior took **3m27s** to finish at a 500K target with 4K maps (496,068 triangles). A 1024 sneaker took **1m08s** at a 200K target with 1K maps (190,378 triangles). These timings exclude inference. Object complexity matters as well as resolution.
@@ -170,10 +174,7 @@ The following measurements used earlier finishing paths. Treat them as historica
 | M4 Max, saved warrior 768 / 1M / 4K, no fill | Finishing only, surface-preservation experiment | 3m49s |
 | M4 Max, saved bear 512 / 200K / 1K, no fill | Finishing only, surface-preservation experiment | 37s |
 
-The shoe demonstrates a useful 16 GB route, not a memory ceiling for every
-asset. A separate 768 warrior generation reached **63.8 GiB peak process
-footprint**. Serialize heavy GPU work; this is not a background workload to
-assume will leave the machine unaffected. [Benchmark details and limits](docs/validation.md).
+The historical 16 GB result used a different finish. We haven't measured the new default on a 16 GB Mac. A separate 768 warrior generation reached **63.8 GiB peak process footprint**. Run one heavy GPU job at a time. [Benchmark details and limits](docs/validation.md).
 
 Experimental `--quantize 4` reduces flow-model weight memory by about 6.4×.
 It did **not** speed up the measured M2 Pro flow-stage benchmark.

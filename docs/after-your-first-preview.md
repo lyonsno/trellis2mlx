@@ -34,6 +34,16 @@ Look at the mouth, the split in the beard and the frame around the lantern. Thes
 
 If the subject works and you want finer geometry, try the [768 recipe](../README.md#more-detail-then-cheaper-iteration). The cascade samples again. Even with the same seed, a favorite detail can change. Keep the good 512 export until you have compared both. Reserve 1024 for a specific detail worth the [extra memory and time](../README.md#runtime-and-memory).
 
+## What changes in Preview
+
+Follow the wires from the lantern up to the glove. Then look at the rim of the helmet and the split in the moustache. The new Preview holds those curves with **80% fewer triangles** on this warrior.
+
+![Left, Direct at 473,927 triangles with a fragmented glove and helmet. Right, Rebuild at 95,123 triangles with two lantern wires and a rounded moustache.](../assets/examples/warrior-preview-finishes.png)
+
+Both runs used the same foreground image, seed 42, eight steps at 512, no cascade, a 100K target and 512-pixel maps. The saved raw mesh and texture predictions matched byte for byte. Direct used the earlier simplify-first recipe with exterior repair and no hole filling. Rebuild used zero projection. Each GLB is shown as exported under matching cameras and lights, with both sides visible on Direct and one side on Rebuild.
+
+The target is approximate. Direct stopped well above it here. A repeat of Rebuild yielded 94,429 triangles. If a recessed detail gets softer, [compare the two finishes on the same checkpoints](#rebuild-at-the-same-target) before spending time on another prediction.
+
 ## How low can you go?
 
 Try 15K for a distant character, 200K for a closer look and 500K if the camera gets close to fine details. Use the same saved prediction each time. In **Refinish**, leave **Rebuild** selected and change **Target faces**. Keep texture size fixed. Compare silhouettes first, then look at the actual prop or expression you need to read in the shot.
