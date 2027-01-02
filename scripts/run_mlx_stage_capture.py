@@ -746,6 +746,11 @@ def build_route_identity(
             "decoder_silu_lut_content_sha256_effective": decoder_identity[
                 "content_sha256_effective"
             ],
+            "finish": "direct",
+            "component_filter": (
+                "post_split_each_pass" if args.reference_cleanup else "pre_split_once"
+            ),
+            "hole_fill": True,
             "reference_cleanup": args.reference_cleanup,
             "qem_simplify": args.qem_simplify,
             "qem_backend": args.qem_backend,
@@ -1760,6 +1765,9 @@ def _validate_final_glb_checkpoint(
     ):
         raise ValueError("final_glb decoder route differs from requested route")
     postprocess_fields = (
+        "finish",
+        "component_filter",
+        "hole_fill",
         "reference_cleanup",
         "qem_simplify",
         "qem_backend",
@@ -3820,6 +3828,9 @@ def _build_generate_command(args: argparse.Namespace, checkpoint_dir: Path) -> l
         sys.executable,
         "-u",
         "generate.py",
+        # This parity capture measures the original cleanup and its QEM controls.
+        "--finish",
+        "direct",
         "--image",
         str(Path(args.image)),
         "--output",

@@ -3,9 +3,9 @@
     uv pip install -e .
     python app.py
 
-Generation runs as a child process, one run at a time. Every run keeps its
-image, command, log, checkpoints and GLB in its own folder under --runs-dir,
-so anything started here can be repeated or continued from a terminal.
+Generation runs as a child process, one run at a time. A new generation keeps
+its image, command, log, checkpoints and GLB under --runs-dir. Rebuild in
+Refinish uses the original checkpoints without writing another set.
 """
 import argparse
 import atexit
@@ -48,9 +48,8 @@ TEXTURE_SIZES = [512, 1024, 2048, 4096]
 HEADINGS = {"queued": "Queued", "running": "Running", "succeeded": "Done", "failed": "Failed",
             "cancelled": "Stopped", "interrupted": "Interrupted"}
 MEMORY_NOTE = (
-    "This Mac has {memory:.0f} GB of memory. How much a run needs depends on the object: the "
-    "textured shoe cascade peaked at 6.75 GB on a 16 GB M2 Pro, and one 768 run of a complex "
-    "object peaked at 63.8 GiB. Start with Preview, then refinish or go Detailed.")
+    "This Mac has {memory:.0f} GB of memory. How much a run needs depends on the object. "
+    "Even Preview can use tens of gigabytes. Start there, then refinish before trying Detailed.")
 
 
 def _whole(name, value):

@@ -38,9 +38,13 @@ If the subject works and you want finer geometry, try the [768 recipe](../README
 
 Try 15K for a distant character, 200K for a closer look and 500K if the camera gets close to fine details. Use the same saved prediction each time. In **Refinish**, leave **Rebuild** selected and change **Target faces**. Keep texture size fixed. Compare silhouettes first, then look at the actual prop or expression you need to read in the shot.
 
+![Untextured details of the lantern, beard and cloak on the dense shell, earlier 29,976-triangle rebuild and new 13,877-triangle export.](../assets/examples/warrior-14k.png)
+
+The right column uses **54% fewer triangles** than the middle one. Both lantern wires survive. The cloak has broader facets. See the [same small export with textures](../README.md).
+
 ![The same 512 warrior before reduction and with the earlier 500K, weighted 200K and weighted 500K reductions.](../assets/examples/warrior-budgets.png)
 
-One 512 prediction, seed 80301, 12 steps, no cascade. The reference is the rebuilt shell before simplification. Each column has the same cameras, untextured shading and backface culling. The reduced meshes here are intermediate geometry before UVs. The [small-budget example](../README.md) uses geometry from finished GLBs for the two reduced columns.
+One 512 prediction, seed 80301, 12 steps, no cascade. The reference is the rebuilt shell before simplification. Each column has the same cameras, untextured shading and backface culling. The reduced meshes here are intermediate geometry before UVs. The two reduced columns of the lantern comparison above use geometry from finished GLBs.
 
 At 198,380 triangles the visible depth of the face and coat was close to the earlier 492,304-triangle result. The hand was slightly less accurate. At 497,898 triangles the new version stayed closer to the shell in all three close-ups. These are results for this character. One of the lantern wires already stops short of the glove in the raw prediction. Reducing the shell can preserve that wire but cannot attach the missing end.
 

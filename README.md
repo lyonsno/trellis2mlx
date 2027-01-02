@@ -23,11 +23,11 @@ No NVIDIA GPU or PyTorch is required for the native route.
 
 These earlier GLBs were rendered in Kaminos without geometry retouching. [Settings and provenance](docs/examples.json).
 
-**New in 0.2.0** · The default finisher rebuilds the surface, spends more triangles on visible detail and transfers the original materials. Look at the two fine strands above the lantern, then the folds across the back. The right column uses **54% fewer triangles** than the middle one.
+**New in 0.2.0** · The default finisher rebuilds the surface, spends more triangles on visible detail and transfers the original materials. This warrior came out at **13,877 triangles** with 2K maps. Look at the two fine strands above the lantern and the folds across the back.
 
-![Untextured details from one warrior. The dense shell, the earlier 29,976-triangle rebuild and the new 13,877-triangle export share the same camera and lighting.](assets/examples/warrior-14k.png)
+![A 512 warrior, a close view of both lantern wires and the back of the fur cloak. All three views use the same textured GLB.](assets/examples/warrior-14k-textured.png)
 
-[See the reference at larger budgets and try it on a saved run](docs/after-your-first-preview.md#how-low-can-you-go). Rebuilding costs time and memory. On this 512 warrior the new reduction took about **21 seconds longer** at a 200K target on an M4 Max. [Timings and tradeoffs](#runtime-and-memory).
+[See the geometry beside the earlier 29,976-triangle result and the full surface](docs/after-your-first-preview.md#how-low-can-you-go). Rebuilding costs time and memory. At a 200K target on an M4 Max, the new reduction took about **21 seconds longer** than the earlier rebuild on this warrior. [Timings and tradeoffs](#runtime-and-memory).
 
 ## Quick start
 
@@ -99,11 +99,11 @@ Rebuild exports an opaque, single-sided surface. Inspect thin parts, deep openin
 
 ## Web interface
 
-`python app.py` ([install and start](#in-your-browser)) drives the same commands as the CLI. **Preview** uses the eight-step recipe above and **Detailed** uses the 768 recipe below. Both start with Rebuild. Follow the stages and log, orbit the result and download the GLB. Check the actual triangle count beside the requested target.
+`python app.py` ([install and start](#in-your-browser)) runs `generate.py` for new models. **Preview** uses the eight-step recipe above and **Detailed** uses the 768 recipe below. Both start with Rebuild. Follow the stages and log, orbit the result and download the GLB. Check the actual triangle count beside the requested target.
 
-**Refinish** reuses a saved run’s raw mesh and material predictions. Pick a target, a texture size and a method. Rebuild starts at zero projection. **Direct** exposes the older cleanup controls. For new generations you can find it under **Settings → Surface**.
+**Refinish** reuses a saved run’s raw mesh and material predictions. Pick a target, a texture size and a method. Rebuild starts at zero projection. It runs `python -m trellmlx.finishing`, shows progress in the log and writes a GLB. It uses the original checkpoints without writing a second set. For new intermediate checkpoints, use `generate.py --resume` with `--save-checkpoints` and a fresh directory. **Direct** exposes the older cleanup controls. For new generations you can find it under **Settings → Surface**.
 
-Runs go one at a time, each as its own process: memory is returned when a run ends, and **Stop** ends one straight away. Every run keeps its image, exact command, log, checkpoints and GLB in `runs/<time>-<name>/`, so anything started in the page can be repeated or continued from a terminal. If the app is closed with Ctrl-C, the run in progress stops with it. If the app is killed outright, that run carries on by itself and keeps the runs folder; the app will not start there again until it ends.
+Runs go one at a time, each in its own process. **Stop** ends the active process. New generations keep their input, exact command, log, checkpoints and GLB in `runs/<time>-<name>/` so you can repeat them from a terminal. If the app is closed with Ctrl-C, the run in progress stops with it. If the app is killed outright, that run carries on by itself and keeps the runs folder; the app will not start there again until it ends.
 
 **Download missing weights** runs the `hf download` commands above for whatever is not there yet, one run per repository, in the same queue and with the same log. The page moves on to the next as each finishes, and **Stop downloading** ends them all. Pressing the button again fetches what is still missing. It uses the login `hf` already has; the page never asks for a token. Without access to DINOv3 that one download fails and the other weights still arrive: request access, run `hf auth login`, and press the button again. Generating becomes possible as soon as the files are there, with no reload.
 
@@ -148,14 +148,13 @@ With no overrides the CLI requests a 1024 cascade, 12 steps, a 200K face target,
 | `--texture-size` | Baked atlas resolution. 4K maps can improve surface appearance, but cannot restore deleted geometry. |
 | `--finish rebuild` | Default. Reconstruct a shell, reduce it and rebake materials from the original. |
 | `--finish direct` | Work on the decoded mesh. Useful for comparing small openings or running an older recipe. |
-
 | `--save-checkpoints` / `--resume` | Save inference products and reuse them for finishing experiments. |
 
 Parallel edge collapses can undershoot the target. On Direct, filling can also add substantial geometry. For compatibility, a zero face target, direct cleanup flags such as `--simplify-first` or `--no-hole-fill`, a non-auto UV choice or CPU baking select Direct when the method is omitted. Remove those overrides to use Rebuild. Explicitly requesting Rebuild alongside them gives an error.
 
 ## Runtime and memory
 
-On an M4 Max, a 512 warrior from an RGBA image to a textured GLB took **8m05s** with Rebuild at 12 steps, seed 80301, no cascade, a 200K target and 1K maps. It exported 199,135 triangles. Repeating the finish alone from saved predictions took **1m08s** and exported 197,951 triangles. They used different MLX versions. Times include process startup and exclude queueing. They are single observations.
+On an M4 Max, a 512 warrior from an RGBA image to a textured GLB took **8m45s** with Rebuild at 12 steps, seed 80301, no cascade, a 200K target and 1K maps. It exported 198,543 triangles. An earlier build of the weighted finisher took **1m08s** to finish saved predictions and exported 197,951 triangles. The two runs used different MLX versions. Times include process startup and exclude queueing. They are single observations.
 
 With predictions already saved, the 768 warrior took **3m27s** to finish at a 500K target with 4K maps (496,068 triangles). A 1024 sneaker took **1m08s** at a 200K target with 1K maps (190,378 triangles). These timings exclude inference. Object complexity matters as well as resolution.
 

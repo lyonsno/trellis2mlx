@@ -166,10 +166,11 @@ def test_sparse_coords_stop_happens_before_shape_weight_load():
 
     sparse_coords = source.index('save_checkpoint(\n            args.save_checkpoints,\n            "sparse_coords"')
     shape_model_import = source.index("from trellmlx.models.slat_flow import SLatFlowModel")
-    shape_weight_load = source.index("slat_flow_img2shape_dit_1_3B_512_bf16.safetensors")
+    shape_weight_load = source.index('load_weights(lr_slat_flow, checkpoint_paths["shape_flow_lr"]')
 
-    assert sparse_coords < shape_model_import
-    assert sparse_coords < shape_weight_load
+    stop = source.index('args.stop_after_stage == "sparse_coords"', sparse_coords)
+    assert stop < shape_model_import
+    assert stop < shape_weight_load
 
 
 def test_stage_capture_wrapper_builds_generate_stop_route(tmp_path):
@@ -2927,6 +2928,34 @@ def test_generate_exposes_compact_multi_block_shape_trace():
     assert "trace_block_indices=np.asarray(shape_trace_block_indices" in source
 
 
+@pytest.mark.parametrize("reference", [False, True])
+def test_capture_stays_on_direct_and_binds_component_filter(tmp_path, reference):
+    from scripts.run_mlx_stage_capture import (
+        _build_generate_command,
+        build_parser,
+        build_route_identity,
+    )
+
+    args = build_parser().parse_args(
+        ["--image", "input.png", "--output-dir", str(tmp_path),
+         "--stop-after-stage", "final_glb"]
+        + (["--reference-cleanup"] if reference else [])
+    )
+    command = _build_generate_command(args, tmp_path / "checkpoints")
+    assert "--finish" in command
+    assert command[command.index("--finish") + 1] == "direct"
+    route = build_route_identity(
+        args, command,
+        repo_identity={"commit_requested": None, "commit_effective": "a" * 40,
+                       "dirty": False, "status_porcelain": ""},
+    )["route"]
+    assert route["finish"] == "direct"
+    assert route["component_filter"] == (
+        "post_split_each_pass" if reference else "pre_split_once"
+    )
+    assert route["hole_fill"] is True
+
+
 def test_shape_flow_attention_selectors_compose_into_final_glb_route(tmp_path):
     from scripts.run_mlx_stage_capture import (
         _build_generate_command,
@@ -4109,6 +4138,9 @@ def _final_glb_expected_route():
         "decoder_silu_backend_requested": "cuda-turing-t4-fp16-lut",
         "decoder_silu_lut_sha256_effective": "e" * 64,
         "turing_rsqrt_lut_sha256_effective": "d" * 64,
+        "finish": "direct",
+        "component_filter": "post_split_each_pass",
+        "hole_fill": True,
         "reference_cleanup": True,
         "qem_simplify": True,
         "qem_backend": "source-native",
@@ -4232,6 +4264,9 @@ def _final_glb_checkpoint_routes(expected):
     postprocess = {
         key: expected[key]
         for key in (
+            "finish",
+            "component_filter",
+            "hole_fill",
             "reference_cleanup",
             "qem_simplify",
             "qem_backend",
@@ -4655,7 +4690,14 @@ def test_final_glb_validator_accepts_routes_shaped_by_generate(monkeypatch, tmp_
     monkeypatch.setenv("TRELLIS2MLX_ATTENTION_SOFTMAX_BACKEND", "mlx-softmax")
     monkeypatch.setenv("TRELLIS2MLX_ATTENTION_VALUE_BACKEND", "mlx-matmul")
     texture_route = generate._shape_flow_attention_route_from_env()
-    _, _, decoder_route, postprocess = _final_glb_checkpoint_routes(expected)
+    from types import SimpleNamespace
+
+    _, _, decoder_route, _ = _final_glb_checkpoint_routes(expected)
+    postprocess = generate._postprocess_route(
+        SimpleNamespace(**expected, no_cleanup=False, no_hole_fill=False),
+        _valid_exterior_repair_receipt(),
+        None,
+    )
     checkpoint = tmp_path / "final_glb.npz"
     _write_final_glb_checkpoint(
         checkpoint,
@@ -4674,6 +4716,17 @@ def test_final_glb_validator_accepts_routes_shaped_by_generate(monkeypatch, tmp_
 
     assert validation["shape_flow_attention_route"] == shape_route
     assert validation["texture_attention_route"] == texture_route
+
+    for changed in ({"finish": "rebuild"}, {"component_filter": "disabled"},
+                    {"hole_fill": False}):
+        _write_final_glb_checkpoint(
+            checkpoint, output, shape_route=shape_route, texture_route=texture_route,
+            decoder_route=decoder_route, postprocess_route={**postprocess, **changed},
+        )
+        with pytest.raises(ValueError, match="postprocess route"):
+            _validate_final_glb_checkpoint(
+                checkpoint, expected_output_path=output, expected_route=expected,
+            )
 
 
 def test_source_native_dependency_movement_invalidates_written_primary(
