@@ -117,7 +117,13 @@ def test_a_fine_span_keeps_its_middle_sections():
     mesh = stem + ball
     v = mx.array(mesh.vertices, mx.float32)
     f = mx.array(mesh.faces, mx.int32)
-    sv, sf = simplify(v, f, 850)
+    stats = {}
+    sv, sf = simplify(v, f, 850, stats=stats)
+    assert stats["span_vertices"] > 0
+    assert stats["reduction"] == "visibility_and_spans"
+    unchanged = {}
+    simplify(v, f, len(f), stats=unchanged)
+    assert unchanged == {"reduction": "none", "span_vertices": None}
     reduced = trimesh.Trimesh(np.asarray(sv), np.asarray(sf), process=False)
     assert 0 < len(sf) <= 850
     for z in (-.17, -.01, .17):

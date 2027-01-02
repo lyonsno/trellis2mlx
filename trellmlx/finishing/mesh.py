@@ -11,7 +11,7 @@ from ._build import native_library
 
 
 class _Result(ct.Structure):
-    _fields_ = ([(key, ct.c_int) for key in ("nv", "nf", "charts", "mapped")]
+    _fields_ = ([(key, ct.c_int) for key in ("nv", "nf", "charts", "mapped", "span_vertices")]
                 + [(key, ct.c_void_p) for key in
                    ("vertices", "faces", "normals", "vmap", "chart_faces", "voff", "foff")])
 
@@ -32,7 +32,7 @@ def _copy(pointer, shape, dtype=ct.c_int):
     return values.copy()
 
 
-def _apply(vertices, faces, operation, target=0):
+def _apply(vertices, faces, operation, target=0, stats=None):
     if (vertices.dtype != mx.float32 or vertices.ndim != 2 or vertices.shape[1] != 3
             or not len(vertices) or faces.dtype != mx.int32 or faces.ndim != 2
             or faces.shape[1] != 3 or not len(faces)):
@@ -58,6 +58,11 @@ def _apply(vertices, faces, operation, target=0):
         f = _copy(result.faces, (result.nf, 3))
         if not np.isfinite(v).all() or f.min() < 0 or f.max() >= len(v):
             raise RuntimeError("invalid geometry returned by Metal mesh operation")
+        if operation == 1 and stats is not None:
+            marked = result.span_vertices
+            method = "visibility" if len(faces) > target else "none"
+            stats.update(reduction="visibility_and_spans" if marked > 0 else method,
+                         span_vertices=marked if marked >= 0 else None)
         if operation != 2:
             return mx.array(v), mx.array(f)
         return (v, _copy(result.normals, v.shape, ct.c_float),
@@ -71,10 +76,15 @@ def prefill(vertices, faces):
     return _apply(vertices, faces, 0)
 
 
-def simplify(vertices, faces, target_faces):
+def simplify(vertices, faces, target_faces, *, stats=None):
+    """Reduce a TRELLIS shell in its original unit box, before scene scaling.
+
+    The span and error thresholds are in model units. Optional stats report
+    the number of vertices marked at classification, or None if skipped.
+    """
     if target_faces <= 0:
         raise ValueError("target_faces must be positive")
-    return _apply(vertices, faces, 1, min(target_faces, len(faces)))
+    return _apply(vertices, faces, 1, min(target_faces, len(faces)), stats=stats)
 
 
 def unwrap(vertices, faces):

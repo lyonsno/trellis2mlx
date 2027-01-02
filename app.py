@@ -342,7 +342,7 @@ def build_ui(queue, *, python, script, hf="hf", check_weights=True):
         """
         if not source:
             return (*[gr.skip()] * 6, "")
-        recipe = webui.finish_recipe(source)
+        recipe, method = webui.recorded_finish(source)
         if recipe is None:
             recipe = webui.FinishSettings()
             note = ("No settings are recorded for this folder, so the values below are "
@@ -351,8 +351,7 @@ def build_ui(queue, *, python, script, hf="hf", check_weights=True):
             run_dir = Path(source).parent
             target = (f"target {recipe.target_faces:,} faces" if recipe.target_faces
                       else "no face target")
-            settings = webui.read_manifest(run_dir).get("settings", {})
-            prior = "Rebuild" if settings.get("finish") == "rebuild" else "Direct"
+            prior = method.title()
             note = (f"`{run_dir.name}` used {prior} with {target} and "
                     f"{recipe.texture_size} px maps. The method below is your new choice.")
             delivered = webui.glb_faces(run_dir / webui.OUTPUT_NAME)

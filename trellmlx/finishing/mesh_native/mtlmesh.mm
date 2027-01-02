@@ -733,9 +733,10 @@ std::tuple<int, int> MtlMesh::simplify_step(float lambda_edge_length, float lamb
     }
     // At this scale the two-ring neighborhood begins to span fine wires.
     // Classify once, while both ends still exist, before further reduction.
-    if (!spans_classified && F <= 200000) {
-        protect_spans(PTR<float>(vertices), V, PTR<int>(faces), F, PTR<float>(vertex_exposure));
-        spans_classified = true;
+    if (span_vertices < 0 && F <= 200000) {
+        float* votes = PTR<float>(vertex_exposure);
+        protect_spans(PTR<float>(vertices), V, PTR<int>(faces), F, votes);
+        span_vertices = int(std::count(votes, votes + V, 27.f));
     }
     // Step 1: Compute QEM per vertex
     auto qems = alloc(V * 40UL);  // QEM = 10 floats = 40 bytes

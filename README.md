@@ -21,16 +21,17 @@ No NVIDIA GPU or PyTorch is required for the native route.
 </tr>
 </table>
 
-Actual GLBs rendered in Kaminos, without geometry retouching. The warrior and
-bear use the surface-preservation experiment that became the current cleanup
-rule; the kiln uses the landed implementation. [Settings and provenance](docs/examples.json).
+These earlier GLBs were rendered in Kaminos without geometry retouching. [Settings and provenance](docs/examples.json).
+
+**New in 0.2.0** · The default finisher rebuilds the surface, spends more triangles on visible detail and transfers the original materials. Look at the two fine strands above the lantern, then the folds across the back. The right column uses **54% fewer triangles** than the middle one.
+
+![Untextured details from one warrior. The dense shell, the earlier 29,976-triangle rebuild and the new 13,877-triangle export share the same camera and lighting.](assets/examples/warrior-14k.png)
+
+[See the reference at larger budgets and try it on a saved run](docs/after-your-first-preview.md#how-low-can-you-go). Rebuilding costs time and memory. On this 512 warrior the new reduction took about **21 seconds longer** at a 200K target on an M4 Max. [Timings and tradeoffs](#runtime-and-memory).
 
 ## Quick start
 
-You need an Apple Silicon Mac, Python 3.11 or newer, and
-[uv](https://docs.astral.sh/uv/). A complete textured shoe has been generated on
-a **16 GB M2 Pro**; complex high-resolution objects can need considerably more
-memory. See the [measured runtimes](#runtime-and-memory) below.
+You need an Apple Silicon Mac, Python 3.11 or newer, [uv](https://docs.astral.sh/uv/) and Apple’s Command Line Tools. Run `xcode-select --install` if the tools are missing. The first rebuild compiles two small native libraries locally. High-resolution objects can use tens of gigabytes of memory. Start with Preview.
 
 ```bash
 git clone https://github.com/lyonsno/trellis2mlx.git
@@ -75,7 +76,6 @@ PYTHONPATH=. python generate.py \
   --image your_image.png --output preview.glb \
   --seed 42 --steps 8 --no-cascade \
   --target-faces 100000 --texture-size 512 \
-  --simplify-first --no-hole-fill --repair-exterior-surface \
   --save-checkpoints checkpoints/preview-01
 ```
 
@@ -88,18 +88,20 @@ See [After your first TRELLIS preview](docs/after-your-first-preview.md) for sid
 
 ### Rebuild a surface from a saved preview
 
-If the raw mesh has rounded features that turn angular after simplification, try rebuilding the surface before reducing it. [Compare the warrior’s beard and helmet at the same face target](docs/after-your-first-preview.md#rebuild-at-the-same-target). This experimental MLX and Metal command reuses the saved shape and appearance from the preview above. It needs Apple's Command Line Tools on first use.
+Try the same shape and materials at a smaller budget. Give each export its own filename.
 
 ```bash
-python -m trellmlx.finishing checkpoints/preview-01 rebuilt.glb \
-  --target-faces 100000 --texture-size 512 --project-back 0
+python generate.py --resume checkpoints/preview-01 --output small.glb \
+  --target-faces 15000 --texture-size 512
 ```
 
-Match the camera, triangle target and texture size. The preview displays both sides of a triangle. The rebuild exports an opaque, single-sided surface. For a fair geometry comparison, enable backface culling on both models in your viewer. Rebuilding can soften fine grooves or join surfaces that are close together. [Projection, requirements and limitations](docs/original-metal-remeshing.md).
+Rebuild exports an opaque, single-sided surface. Inspect thin parts, deep openings and grooves from more than one angle. If a gap closes or a groove disappears, [compare the two finishes](docs/after-your-first-preview.md#rebuild-at-the-same-target) or [adjust projection](docs/original-metal-remeshing.md).
 
 ## Web interface
 
-`python app.py` ([install and start](#in-your-browser)) drives the same commands this README describes. **Preview** is the eight-step command above and **Detailed** is the 768 recipe below; **Settings** holds the other controls. The page shows which stage a run has reached, its log, the finished model in a 3D viewer and a download button. The **Refinish** tab changes the face count or texture size of a finished run, or rebuilds its surface, without running the models again. It starts from the settings that run was made with, so two finishes of one run differ only in what you change. A rebuild makes its own surface: it takes the face target and texture size and has no cleanup switches. A finished model's own face count is shown beside the target it was given; the two often differ.
+`python app.py` ([install and start](#in-your-browser)) drives the same commands as the CLI. **Preview** uses the eight-step recipe above and **Detailed** uses the 768 recipe below. Both start with Rebuild. Follow the stages and log, orbit the result and download the GLB. Check the actual triangle count beside the requested target.
+
+**Refinish** reuses a saved run’s raw mesh and material predictions. Pick a target, a texture size and a method. Rebuild starts at zero projection. **Direct** exposes the older cleanup controls. For new generations you can find it under **Settings → Surface**.
 
 Runs go one at a time, each as its own process: memory is returned when a run ends, and **Stop** ends one straight away. Every run keeps its image, exact command, log, checkpoints and GLB in `runs/<time>-<name>/`, so anything started in the page can be repeated or continued from a terminal. If the app is closed with Ctrl-C, the run in progress stops with it. If the app is killed outright, that run carries on by itself and keeps the runs folder; the app will not start there again until it ends.
 
@@ -116,7 +118,6 @@ PYTHONPATH=. python generate.py \
   --image your_image.png --output detailed.glb \
   --seed 42 --resolution 768 --steps 12 \
   --target-faces 500000 --texture-size 4096 \
-  --simplify-first --no-hole-fill --repair-exterior-surface \
   --save-checkpoints checkpoints/detail-01
 ```
 
@@ -126,7 +127,6 @@ Then try a smaller export from the **same saved raw mesh and appearance**:
 PYTHONPATH=. python generate.py \
   --resume checkpoints/detail-01 --output detailed-200k.glb \
   --target-faces 200000 --texture-size 4096 \
-  --simplify-first --no-hole-fill --repair-exterior-surface \
   --save-checkpoints checkpoints/detail-200k
 ```
 
@@ -135,10 +135,7 @@ attributes**. A directory with only conditioning or sparse coordinates is not
 a supported finishing resume: `--resume` stops there with an error and never
 starts a new generation. Keep each run's outputs in a separate directory.
 
-The recipes above deliberately select simplify-first and skip hole filling.
-Without overrides, the CLI requests a 1024 cascade, 12 steps, a 200K face
-target, 1K maps, and hole filling. Check `python generate.py --help` for all
-options; the token budget can reduce the effective cascade resolution.
+With no overrides the CLI requests a 1024 cascade, 12 steps, a 200K face target, 1K maps and Rebuild. The token budget can reduce effective cascade resolution. Check `python generate.py --help` for details.
 
 ### Which control changes what?
 
@@ -149,20 +146,22 @@ options; the token budget can reduce the effective cascade resolution.
 | `--steps` | Sampling work per stage. Start at 8 for previews; the detailed recipe uses 12. |
 | `--target-faces` | Detail retained during simplification. Increasing it does not rerun or improve inference. |
 | `--texture-size` | Baked atlas resolution. 4K maps can improve surface appearance, but cannot restore deleted geometry. |
-| `--no-hole-fill` | Avoids adding filling triangles. Omit it to fill small openings, at the cost of a potentially much larger mesh. |
-| `--repair-exterior-surface` | Enables the exterior-orientation repair used in the examples. It is separate from surface retention. |
+| `--finish rebuild` | Default. Reconstruct a shell, reduce it and rebake materials from the original. |
+| `--finish direct` | Work on the decoded mesh. Useful for comparing small openings or running an older recipe. |
+
 | `--save-checkpoints` / `--resume` | Save inference products and reuse them for finishing experiments. |
 
-A face target is **not a strict final face-count ceiling**. Filling can add
-substantial geometry: the saved warrior grows from 962K faces / 103 MB without
-filling to 1.66M faces / 148 MB with filling, with only a subtle visible change
-in the inspected views. Million-face, UV-expanded exports can also be heavy
-in a browser. Start below that budget unless the object's detail warrants it.
+Parallel edge collapses can undershoot the target. On Direct, filling can also add substantial geometry. For compatibility, a zero face target, direct cleanup flags such as `--simplify-first` or `--no-hole-fill`, a non-auto UV choice or CPU baking select Direct when the method is omitted. Remove those overrides to use Rebuild. Explicitly requesting Rebuild alongside them gives an error.
 
 ## Runtime and memory
 
-These are measured examples, not fixed completion times. Object complexity,
-resolution, thermal state and competing workloads matter.
+On an M4 Max, a 512 warrior from an RGBA image to a textured GLB took **8m05s** with Rebuild at 12 steps, seed 80301, no cascade, a 200K target and 1K maps. It exported 199,135 triangles. Repeating the finish alone from saved predictions took **1m08s** and exported 197,951 triangles. They used different MLX versions. Times include process startup and exclude queueing. They are single observations.
+
+With predictions already saved, the 768 warrior took **3m27s** to finish at a 500K target with 4K maps (496,068 triangles). A 1024 sneaker took **1m08s** at a 200K target with 1K maps (190,378 triangles). These timings exclude inference. Object complexity matters as well as resolution.
+
+In a separate comparison of the reduction step on the same 6.73M-triangle shell, the earlier reducer took 32.5s at 200K and visibility weighting took 53.7s. At 500K it took 30–31s and 50–52s respectively. This measures reduction alone, with the native libraries cached. See [the details at each budget](docs/after-your-first-preview.md#how-low-can-you-go).
+
+The following measurements used earlier finishing paths. Treat them as historical examples. Total time and peak memory depend on the object, resolution, thermal state and other workloads.
 
 | Machine and case | Scope | Measured time |
 |---|---|---:|
@@ -183,18 +182,9 @@ It did **not** speed up the measured M2 Pro flow-stage benchmark.
 
 ## What changed in mesh quality
 
-Fine beard and fur surfaces were being lost during cleanup, even when the raw
-model output contained them. Repairing non-manifold edges split attached
-surfaces into small pieces; a later small-component filter mistook those pieces
-for removable debris.
+Rebuild scores the shell from 26 directions. Edges on visible surfaces cost more to collapse. At low face counts it also checks for thin spans with two distinct ends. This can preserve a handle or a wire even when it occupies very few pixels. Deep recesses get less protection, so inspect the inside of a vessel before committing to a small budget.
 
-The local cleanup now decides which small components to remove **before**
-splitting and preserves that decision through later passes. This recovered
-visible surfaces on the warrior and both bear resolutions, without rerunning
-inference. Hole filling remains a separate choice: keeping existing detail and
-patching openings are different operations.
-
-[Before/after counts, filled/unfilled costs, and the reference-policy distinction](docs/validation.md#surface-preservation).
+The older Direct route keeps the [surface-preservation fix](docs/validation.md#surface-preservation) for beard and fur fragments. [Compare both routes on one saved warrior](docs/after-your-first-preview.md#rebuild-at-the-same-target).
 
 ## Limits and useful next checks
 

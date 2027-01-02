@@ -7,7 +7,7 @@
 using namespace mtlmesh;
 
 struct MeshResult {
-    int nv, nf, charts, mapped;
+    int nv, nf, charts, mapped, span_vertices;
     const void *vertices, *faces, *normals, *vmap, *chart_faces, *voff, *foff;
 };
 
@@ -69,6 +69,7 @@ extern "C" MtlMesh* mesh_apply(const float* vertices, int nv, const int* faces, 
             }
             result->nv = mesh->num_verts;
             result->nf = mesh->num_fcs;
+            result->span_vertices = mesh->span_vertices;
             result->vertices = [mesh->vertices contents];
             result->faces = [mesh->faces contents];
             return mesh.release();

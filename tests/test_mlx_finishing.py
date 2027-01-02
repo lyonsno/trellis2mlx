@@ -118,7 +118,8 @@ def test_default_resume_uses_rebuilt_surface_and_records_source(tmp_path):
     with np.load(saved / 'final_glb.npz') as data:
         route = json.loads(data['postprocess_route_json'].item())
         assert route['finish'] == 'rebuild' and route['project_back'] == 0
-        assert route['reduction'] == 'visibility_and_spans'
+        assert route['reduction'] == 'visibility'
+        assert route['span_vertices'] == 0
         assert 'mesh_raw.npz' in json.loads(data['resume_source_identity_json'].item())['files']
     with np.load(saved / 'mesh_uv.npz') as uv:
         assert len(uv['vmapping']) == len(uv['uvs'])
@@ -130,7 +131,8 @@ def test_direct_cleanup_is_explicit_or_selected_by_legacy_options():
     import generate
     from argparse import Namespace
 
-    original = dict(finish=None, target_faces=200000, uv_method="auto", texture_backend="gpu",
+    original = dict(finish=None, target_faces=200000, texture_size=1024,
+                    uv_method="auto", texture_backend="gpu",
                     no_cleanup=False, simplify_first=False, keep_largest=False, no_hole_fill=False,
                     reference_cleanup=False, qem_simplify=False, repair_exterior_surface=False)
     assert generate._resolve_finish(Namespace(**original)) == 'rebuild'
@@ -144,3 +146,86 @@ def test_direct_cleanup_is_explicit_or_selected_by_legacy_options():
         args.finish = "rebuild"
         with pytest.raises(ValueError, match="direct"):
             generate._resolve_finish(args)
+
+
+@pytest.mark.parametrize("flags,needs_native", [
+    ([], True),
+    (["--stop-after-stage", "mesh_clean"], True),
+    (["--stop-after-stage", "mesh_raw"], False),
+    (["--finish", "direct"], False),
+])
+def test_native_build_precedes_inference_only_for_rebuild(monkeypatch, tmp_path, flags, needs_native):
+    import generate
+    from trellmlx import production_model_loader
+    from trellmlx.finishing import mesh, bvh
+
+    attempts = []
+
+    def stop_at_weights():
+        raise RuntimeError("reached weights")
+
+    def unavailable(directory, sources):
+        attempts.append(directory)
+        raise RuntimeError("missing compiler")
+
+    monkeypatch.setattr(production_model_loader, "build_trellis_production_default_checkpoint_paths",
+                        stop_at_weights)
+    monkeypatch.setattr(mesh, "native_library", unavailable)
+    monkeypatch.setattr(bvh, "native_library", unavailable)
+    mesh._backend.cache_clear()
+    monkeypatch.setattr(sys, "argv", ["generate.py", "--image", "unused.png",
+                                     "--save-checkpoints", str(tmp_path), *flags])
+    with pytest.raises(RuntimeError, match="missing compiler" if needs_native else "reached weights"):
+        generate.main()
+    assert bool(attempts) == needs_native
+
+
+@pytest.mark.parametrize("kind,message", [
+    ("texture", "six finite appearance"),
+    ("coords", "appearance coordinates"),
+    ("grid", "conflicting mesh_grid_size"),
+    ("missing", "python -m trellmlx.finishing"),
+    ("bound", "entered rebuild"),
+])
+def test_resume_checks_bound_appearance_before_rebuilding(monkeypatch, tmp_path, kind, message):
+    import generate
+    from trellmlx.finishing import pipeline
+    from trellmlx.checkpoint import save_checkpoint
+
+    fields = {} if kind == "missing" else {"mesh_grid_size": 16}
+    save_checkpoint(tmp_path, "mesh_raw", vertices=np.eye(3), faces=np.array([[0, 1, 2]]),
+                    **fields)
+    save_checkpoint(tmp_path, "texture",
+                    tex_coords_spatial=np.array([[0, 0, 16 if kind == "coords" else 1]]),
+                    tex_np=np.zeros((1, 5 if kind == "texture" else 6)), **fields)
+    if kind == "grid":
+        np.savez(tmp_path / "mesh_raw.npz", vertices=np.eye(3), faces=np.array([[0, 1, 2]]),
+                 mesh_grid_size=32)
+    opens = []
+    load = np.load
+
+    def once(path, *args, **kwargs):
+        assert path not in opens and len(opens) < 2
+        opens.append(path)
+        return load(path, *args, **kwargs)
+
+    def reached(*args, **kwargs):
+        raise ValueError("entered rebuild")
+
+    monkeypatch.setattr(np, "load", once)
+    monkeypatch.setattr(pipeline, "rebuild_geometry", reached)
+    monkeypatch.setattr(sys, "argv", ["generate.py", "--resume", str(tmp_path)])
+    with pytest.raises(ValueError, match=message):
+        generate.main()
+
+
+def test_invalid_texture_size_does_not_load_weights(monkeypatch, capsys):
+    import generate
+    from trellmlx import production_model_loader
+
+    monkeypatch.setattr(production_model_loader, "build_trellis_production_default_checkpoint_paths",
+                        lambda: pytest.fail("attempted to load model"))
+    monkeypatch.setattr(sys, "argv", ["generate.py", "--image", "unused.png", "--texture-size", "0"])
+    with pytest.raises(SystemExit):
+        generate.main()
+    assert "--texture-size must be positive" in capsys.readouterr().err

@@ -1855,3 +1855,15 @@ def test_default_generation_and_refinishing_offer_rebuilt_geometry(tmp_path):
         assert _callback(page, "apply_preset")("detailed")[-1] == "rebuild"
     finally:
         queue.close()
+
+
+def test_recorded_finisher_and_settings_come_from_one_read(monkeypatch, tmp_path):
+    run = webui.create_generate_run(tmp_path / "runs", webui.PRESETS["preview"],
+                                    [_image(tmp_path)], python="python", script=GENERATE)
+    checkpoints = tmp_path / "runs" / run["id"] / "checkpoints"
+    snapshots = iter([run, None])
+    monkeypatch.setattr(webui, "read_manifest", lambda _: next(snapshots))
+    recipe, method = webui.recorded_finish(checkpoints)
+    assert recipe.target_faces == run["settings"]["target_faces"]
+    assert method == "rebuild"
+    assert webui.recorded_finish(checkpoints) == (None, None)

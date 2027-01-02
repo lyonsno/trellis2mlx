@@ -89,7 +89,16 @@ def load_checkpoint(checkpoint_dir: str, stage: str):
     meta_path = os.path.join(checkpoint_dir, f"{stage}.json")
     if os.path.exists(meta_path):
         with open(meta_path) as f:
-            result.update(json.load(f))
+            metadata = json.load(f)
+            if stage in ("mesh_raw", "texture"):
+                if not isinstance(metadata, dict):
+                    raise ValueError(f"invalid checkpoint metadata in {meta_path}")
+                if "mesh_grid_size" in result and "mesh_grid_size" in metadata:
+                    grid = result["mesh_grid_size"].item()
+                    other = metadata["mesh_grid_size"]
+                    if type(grid) is not int or type(other) is not int or grid != other:
+                        raise ValueError("conflicting mesh_grid_size values")
+            result.update(metadata)
 
     # Reconstruct lists (subdivision masks)
     for key in list(result.keys()):

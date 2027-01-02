@@ -1,6 +1,10 @@
 # Rebuild a saved surface on Apple Silicon
 
-## MLX and Metal (experimental)
+## MLX and Metal
+
+Keep geometry in the original TRELLIS unit box through reduction. The error and thin-span thresholds assume this scale. Scale the exported GLB for your scene afterward.
+
+The final checkpoint from `generate.py` records the effective method in `postprocess_route_json`. On Rebuild, `reduction` is `none` when the shell already fits the budget, `visibility` for exterior weighting alone, or `visibility_and_spans` when it also marks vertices on narrow connections. The reducer checks for spans once, at the first reduction step that starts at or below 200,000 triangles. A null `span_vertices` means it skipped the check. Zero means it found none. A positive count measures vertices marked at that step, before further collapses.
 
 Start with a [saved preview](../README.md#quick-start). Use the directory containing `mesh_raw.npz` and `texture.npz` from the **same generation**. Keep the accompanying JSON files. The command checks grid size agreement between those files, the arrays and any explicit setting. A matching grid alone cannot establish that two files came from the same run.
 
@@ -13,7 +17,7 @@ This example requests 200K faces and 1K maps. [See the two finishes on the same 
 
 At zero projection, the exporter fills small loops, builds a new shell around the surface and simplifies that shell. Higher `--project-back` values move vertices toward their nearest point on the filled original before simplification. Try `0.9` to recover small grooves and compare thin features and edges for roughness. Both settings sample color, metalness and roughness from the original. The rebuilt surface can bridge narrow gaps and soften corners. Inspect it from both sides, especially at open edges and junctions.
 
-The regular Python install includes the native sources. Install Apple's Command Line Tools (`xcode-select --install`) if needed. On first use the exporter builds two small host libraries with `clang++` and caches them under `~/Library/Caches/trellis2mlx` or `$XDG_CACHE_HOME/trellis2mlx`. It compiles the shaders at runtime. This path uses MLX kernels for distance queries, contouring and texture transfer, native Metal for mesh operations, CPU code for hierarchy construction and compaction, xatlas for UVs, OpenCV for filling unused texels and trimesh for export. It needs neither PyTorch nor separately built CuMesh extensions. It checks a deep test hierarchy and the input surface before reconstruction. An error stops export. The default `generate.py` path is unchanged.
+The regular Python install includes the native sources. Install Apple's Command Line Tools (`xcode-select --install`) if needed. On first use the exporter builds two small host libraries with `clang++` and caches them under `~/Library/Caches/trellis2mlx` or `$XDG_CACHE_HOME/trellis2mlx`. It compiles the shaders at runtime. This path uses MLX kernels for distance queries, contouring and texture transfer, native Metal for mesh operations, CPU code for hierarchy construction and compaction, xatlas for UVs, OpenCV for filling unused texels and trimesh for export. It needs neither PyTorch nor separately built CuMesh extensions. It checks a deep test hierarchy and the input surface before reconstruction. An error stops export. This is the default finish in `generate.py`, its `--resume` mode and the browser. Use `--finish direct` for the earlier cleanup path.
 
 The native mesh and contouring code adapts [mtlmesh](https://github.com/pedronaugusto/mtlmesh) and the hierarchy adapts [mtlbvh](https://github.com/pedronaugusto/mtlbvh). See the [mesh license](../trellmlx/finishing/mesh_native/LICENSE) and [BVH license](../trellmlx/finishing/bvh_native/LICENSE.txt).
 
@@ -26,7 +30,7 @@ directly to the face target, unwrap, transfer normals through UV vertex maps,
 and bake attributes sampled from the original surface. It does not run the
 additional post-reconstruction cleanup used by the historical Mac exporter.
 
-The ordinary MLX generation and finishing defaults are unchanged. This option
+This separate comparison option
 uses the existing **Torch-facing Metal** CuMesh, MtlBVH, mtldiffrast and
 FlexGEMM modules; they are optional and are not installed by the core package.
 CPU host tensors orchestrate custom Metal kernels. This is not a pure-MLX or

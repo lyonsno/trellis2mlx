@@ -169,6 +169,10 @@ def _check_array(array, name, dtype):
         raise ValueError(f"{name} must have shape (N, 3)")
 
 
+def _builder():
+    return native_library("bvh_native", ("bvh_build.cpp",)).trellis_build_bvh
+
+
 class BVH:
     """Four-way hierarchy with original int32 face IDs and float32 coordinates."""
 
@@ -187,7 +191,7 @@ class BVH:
         if f.min() < 0 or f.max() >= len(v):
             raise ValueError("BVH face indices outside vertex array")
 
-        build = native_library("bvh_native", ("bvh_build.cpp",)).trellis_build_bvh
+        build = _builder()
         words = np.ctypeslib.ndpointer(np.uint32, ndim=2, flags="C_CONTIGUOUS")
         build.argtypes = [np.ctypeslib.ndpointer(np.float32, ndim=2, flags="C_CONTIGUOUS"),
                           np.ctypeslib.ndpointer(np.int32, ndim=2, flags="C_CONTIGUOUS"),

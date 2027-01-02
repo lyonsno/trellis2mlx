@@ -528,6 +528,8 @@ def _resolve_finish(args):
               or args.keep_largest or args.simplify_first or args.reference_cleanup
               or args.repair_exterior_surface or args.qem_simplify
               or args.texture_backend == "cpu" or args.uv_method != "auto")
+    if args.texture_size <= 0:
+        raise ValueError("--texture-size must be positive")
     if args.target_faces < 0:
         raise ValueError("--target-faces must be nonnegative")
     if direct and args.finish == "rebuild":
@@ -544,10 +546,12 @@ def _prepare_surface(args, vertices, faces, mesh_grid_size, turing_lut, turing_l
     print(f"  Surface finish: {args.finish} (target {args.target_faces:,})", flush=True)
     if args.finish == "rebuild":
         from trellmlx.finishing.pipeline import rebuild_geometry
+        stats = {}
         v, f, source = rebuild_geometry(vertices, faces, grid_size=mesh_grid_size,
-                                        target_faces=args.target_faces, phase=_finish_phase)
+                                        target_faces=args.target_faces, phase=_finish_phase,
+                                        stats=stats)
         print(f"  Reduced to {len(f):,} faces", flush=True)
-        return np.asarray(v), np.asarray(f), source, None
+        return np.asarray(v), np.asarray(f), source, None, stats
 
     vertices, faces = _cleanup_and_simplify_mesh(
         vertices,
@@ -572,7 +576,7 @@ def _prepare_surface(args, vertices, faces, mesh_grid_size, turing_lut, turing_l
         enabled=args.repair_exterior_surface,
         component_orientation_confidence=args.exterior_orientation_confidence,
     )
-    return vertices, faces, None, exterior_surface_receipt
+    return vertices, faces, None, exterior_surface_receipt, None
 
 
 def _unwrap_surface(args, vertices, faces):
@@ -595,8 +599,7 @@ def _unwrap_surface(args, vertices, faces):
 def _bake_surface(args, source, uv_verts, uv_faces, uvs, vmapping, normals,
                   tex_coords_spatial, tex_np, mesh_grid_size):
     if args.finish == "rebuild":
-        from trellmlx.finishing.pipeline import bake_surface, validate_appearance
-        validate_appearance(tex_np, tex_coords_spatial, mesh_grid_size, args.texture_size)
+        from trellmlx.finishing.pipeline import bake_surface
         return bake_surface(source, mx.array(uv_verts), mx.array(uv_faces), mx.array(uvs),
                             normals, tex_np, tex_coords_spatial, grid_size=mesh_grid_size,
                             texture_size=args.texture_size, phase=_finish_phase)
@@ -647,11 +650,11 @@ def _bake_surface(args, source, uv_verts, uv_faces, uvs, vmapping, normals,
     return textured_mesh
 
 
-def _postprocess_route(args, exterior_surface_receipt):
+def _postprocess_route(args, exterior_surface_receipt, reduction):
     if args.finish == "rebuild":
         return {
             "finish": "rebuild", "band": 1., "project_back": 0.,
-            "reduction": "visibility_and_spans", "target_faces": args.target_faces,
+            **reduction, "target_faces": args.target_faces,
             "uv_method": "metal_charts_xatlas", "bake": "original_surface",
             "texture_size": args.texture_size,
         }
@@ -2070,13 +2073,17 @@ def main():
 
             vertices = mesh_data["vertices"]
             faces = mesh_data["faces"]
-            if args.finish == "rebuild":
-                from trellmlx.finishing.pipeline import checkpoint_grid
-                mesh_grid_size = checkpoint_grid(args.resume)
-            else:
-                mesh_grid_size = int(mesh_data["mesh_grid_size"])
             tex_np = tex_data["tex_np"]
             tex_coords_spatial = tex_data["tex_coords_spatial"]
+            if args.finish == "rebuild":
+                from trellmlx.finishing.pipeline import resolve_grid, validate_appearance
+                grids = (d["mesh_grid_size"] for d in (mesh_data, tex_data)
+                         if "mesh_grid_size" in d)
+                mesh_grid_size = resolve_grid(g.item() if isinstance(g, np.ndarray) else g
+                                              for g in grids)
+                validate_appearance(tex_np, tex_coords_spatial, mesh_grid_size, args.texture_size)
+            else:
+                mesh_grid_size = int(mesh_data["mesh_grid_size"])
 
             print(f"  Loaded mesh: {len(vertices):,}V {len(faces):,}F", flush=True)
             print(f"  Loaded texture: {tex_np.shape[0]:,} voxels, {tex_np.shape[1]} channels", flush=True)
@@ -2084,7 +2091,7 @@ def main():
             t_total = time.perf_counter()
 
             # Re-run cleanup + simplification with current settings
-            vertices, faces, source, exterior_surface_receipt = _prepare_surface(
+            vertices, faces, source, exterior_surface_receipt, reduction = _prepare_surface(
                 args, vertices, faces, mesh_grid_size, turing_lut, turing_lut_sha256)
             if args.save_checkpoints:
                 from trellmlx.checkpoint import save_checkpoint
@@ -2139,7 +2146,7 @@ def main():
                         args.output,
                         producer_mode="resume",
                         postprocess_route=_postprocess_route(
-                            args, exterior_surface_receipt
+                            args, exterior_surface_receipt, reduction
                         ),
                         route_arrays={
                             "resume_source_identity_json": np.asarray(
@@ -2164,6 +2171,9 @@ def main():
     from trellmlx.samplers import flow_euler_sample
     from trellmlx.cleanup import cleanup_model, cleanup
 
+    if args.finish == "rebuild" and args.stop_after_stage in (None, "mesh_clean", "mesh_uv", "final_glb"):
+        from trellmlx.finishing.pipeline import preflight_native
+        preflight_native()
     checkpoint_paths = build_trellis_production_default_checkpoint_paths()
 
     if args.shape_slat_sample:
@@ -3740,6 +3750,9 @@ def main():
     print(f"  Extracted: {time.perf_counter()-t0:.1f}s", flush=True)
     print(f"  {len(vertices):,} vertices, {len(faces):,} faces", flush=True)
 
+    del dec_out, dec_coords, dec_coords_np, dec_feats_np
+    cleanup()
+
     # Save raw mesh checkpoint (before cleanup/simplification)
     if args.save_checkpoints:
         from trellmlx.checkpoint import save_checkpoint
@@ -3759,7 +3772,7 @@ def main():
             print("  Stop after stage: mesh_raw", flush=True)
             return
 
-    vertices, faces, source, exterior_surface_receipt = _prepare_surface(
+    vertices, faces, source, exterior_surface_receipt, reduction = _prepare_surface(
         args, vertices, faces, mesh_grid_size, turing_lut, turing_lut_sha256)
     if args.save_checkpoints:
         from trellmlx.checkpoint import save_checkpoint
@@ -3785,6 +3798,12 @@ def main():
         if args.stop_after_stage == "mesh_clean":
             print("  Stop after stage: mesh_clean", flush=True)
             return
+
+    # Preserve checkpoint order, but keep the raw BVH out of both texture
+    # models' memory peaks. Saved-input refinishing can reuse the same tree.
+    if source is not None:
+        source = (source[0], source[1], None)
+        cleanup()
 
     # === Stage 4: Texture SLat ===
     print("\n=== Stage 4: Texture SLat ===", flush=True)
@@ -3865,6 +3884,11 @@ def main():
     print("\n=== Stage 6: Texture Baking ===", flush=True)
 
     tex_coords_spatial = np.array(tex_coords)[:, 1:4]  # drop batch dim
+    if args.finish == "rebuild":
+        from trellmlx.finishing.pipeline import validate_appearance
+        del tex_out, tex_coords, tex_slat, tex_noise, shape_subs, shape_cond
+        cleanup()
+        validate_appearance(tex_np, tex_coords_spatial, mesh_grid_size, args.texture_size)
 
     # UV unwrap
     uv_verts, uv_faces, uvs, vmapping, normals, method_name = _unwrap_surface(
@@ -3899,7 +3923,7 @@ def main():
                 args.output,
                 producer_mode="fresh",
                 postprocess_route=_postprocess_route(
-                    args, exterior_surface_receipt
+                    args, exterior_surface_receipt, reduction
                 ),
                 route_arrays={
                     "shape_flow_attention_route_json": np.asarray(

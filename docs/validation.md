@@ -121,6 +121,8 @@ uv run --with pytest python -m pytest tests/ -v
 
 ## Surface preservation
 
+This section covers the earlier **Direct** route. See [the comparison at lower budgets](after-your-first-preview.md#how-low-can-you-go) for the default Rebuild route.
+
 Saved warrior and bear meshes exposed a specific cleanup bug: edge repair kept
 the triangles but disconnected fine sheets; the following small-component
 filter then deleted those sheets as if they were floating debris. The local
@@ -144,7 +146,7 @@ and 103.1 MB without filling (both with 4K textures). Filling adds triangles; it
 does not generate new inferred detail. `--target-faces` is a simplification
 target, not a strict final face-count ceiling.
 
-Use `--simplify-first --no-hole-fill` for a lighter detailed mesh. Omit
+On Direct, use `--finish direct --simplify-first --no-hole-fill` for a lighter detailed mesh. Omit
 `--no-hole-fill` when filling small openings is worth the additional geometry.
 The explicit `--reference-cleanup` comparison retains its original
 split-then-filter semantics and cannot be combined with `--no-hole-fill`.

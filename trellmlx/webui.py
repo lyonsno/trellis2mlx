@@ -32,7 +32,7 @@ __all__ = [
     "FinishSettings", "GenerateSettings", "JobQueue", "MissingWeights", "PRESETS",
     "RUN_SCHEMA", "RebuildSettings", "RunsFolderBusy", "can_refinish",
     "create_download_run", "create_generate_run", "create_rebuild_run", "create_refinish_run",
-    "downloads_to_offer", "find_hf", "finish_recipe",
+    "downloads_to_offer", "find_hf", "finish_recipe", "recorded_finish",
     "generate_command", "glb_faces", "glb_problem", "list_runs", "memory_gib", "read_log",
     "read_manifest", "rebuild_command", "refinish_command", "refinish_sources",
     "replace", "requested_faces", "run_status", "stage_progress", "unsaved_warning",
@@ -298,6 +298,11 @@ def finish_recipe(checkpoints) -> FinishSettings | None:
     terminal with ``--save-checkpoints``, say), and for a run whose record
     holds nothing usable.
     """
+    return recorded_finish(checkpoints)[0]
+
+
+def recorded_finish(checkpoints) -> tuple[FinishSettings | None, str | None]:
+    """Read both settings and the previous method from a single snapshot."""
     folder = Path(checkpoints)
     manifest = read_manifest(folder.parent) if folder.name == CHECKPOINTS_NAME else None
     settings = manifest.get("settings") if manifest else None
@@ -306,10 +311,13 @@ def finish_recipe(checkpoints) -> FinishSettings | None:
                                    for field in fields(FinishSettings)})
         _finish_flags(recipe)
     except (KeyError, TypeError, ValueError):
-        return None
+        return None, None
     switches = (recipe.fill_holes, recipe.repair_exterior, recipe.simplify_first,
                 recipe.keep_largest)
-    return recipe if all(isinstance(switch, bool) for switch in switches) else None
+    method = settings.get("finish", "direct")
+    if method not in ("direct", "rebuild") or not all(isinstance(s, bool) for s in switches):
+        return None, None
+    return recipe, method
 
 
 def _create_run(run_dir: Path, kind: str, settings, command: list[str], **extra) -> dict:

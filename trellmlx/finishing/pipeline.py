@@ -15,6 +15,16 @@ from .mesh import prefill, simplify, unwrap
 from .remesh import remesh_narrow_band_dc
 
 
+def preflight_native():
+    """Compile or load both libraries before starting expensive generation."""
+    from .mesh import _backend
+    from .bvh import _builder
+    if not mx.metal.is_available():
+        raise RuntimeError("MLX remeshing requires Apple Metal")
+    _backend()
+    _builder()
+
+
 def _verify_surface(bvh, vertices, faces):
     referenced = mx.zeros(len(vertices), mx.int32).at[faces].maximum(1)
     points = vertices[mx.array(np.flatnonzero(np.asarray(referenced)), mx.int32)]
@@ -56,7 +66,7 @@ def to_glb(vertices, faces, attrs, coords, *, grid_size, target_faces=1_000_000,
 
 
 def validate_appearance(attrs, coords, grid_size, texture_size):
-    if not isinstance(texture_size, (int, np.integer)) or texture_size <= 0:
+    if isinstance(texture_size, bool) or not isinstance(texture_size, (int, np.integer)) or texture_size <= 0:
         raise ValueError("invalid texture size")
     attrs, coords = np.asarray(attrs), np.asarray(coords)
     if (coords.dtype.kind not in 'iu' or not len(coords) or coords.shape != (len(attrs), 3)
@@ -67,7 +77,7 @@ def validate_appearance(attrs, coords, grid_size, texture_size):
 
 
 def rebuild_geometry(vertices, faces, *, grid_size, target_faces, band=1.,
-                     project_back=0., capture=None, phase=None):
+                     project_back=0., capture=None, phase=None, stats=None):
     """Return the reduced shell and the filled source needed to texture it."""
     if not mx.metal.is_available():
         raise RuntimeError("MLX remeshing requires Apple Metal")
@@ -105,7 +115,7 @@ def rebuild_geometry(vertices, faces, *, grid_size, target_faces, band=1.,
     # The mesh backend allocates its own Metal buffers outside the MLX cache.
     mx.clear_cache()
     notify("simplify")
-    v, f = simplify(v, f, target_faces)
+    v, f = simplify(v, f, target_faces, stats=stats)
     record("reduced", vertices=v, faces=f)
     return v, f, (original_v, original_f, bvh)
 
@@ -115,6 +125,11 @@ def bake_surface(source, out_v, out_f, uv, vertex_normals, attrs, coords, *,
     """Bake against the original, using normals indexed onto UV seams."""
     original_v, original_f, bvh = source
     notify = phase or (lambda name: None)
+    if bvh is None:
+        # Fresh generation releases the tree during texture inference.
+        notify("bake_bvh")
+        bvh = BVH(original_v, original_f)
+        _verify_surface(bvh, original_v, original_f)
     texels, mask = bake(out_v, out_f, uv, original_v, original_f, bvh,
                         mx.array(attrs, mx.float32), mx.array(coords, mx.int32),
                         grid_size=grid_size, texture_size=texture_size, phase=notify)
@@ -150,12 +165,18 @@ def checkpoint_grid(checkpoints, grid_size=None):
                     grids.append(meta["mesh_grid_size"])
             if "mesh_grid_size" in data:
                 grids.append(data["mesh_grid_size"].item())
-        for grid in grids:
-            if isinstance(grid, bool) or not isinstance(grid, (int, np.integer)) or grid <= 0:
-                raise ValueError("mesh_grid_size must be a positive integer")
-            if grid_size is not None and grid != grid_size:
-                raise ValueError("conflicting mesh_grid_size values")
-            grid_size = int(grid)
-        if grid_size is None:
-            raise ValueError("legacy checkpoints need an explicit --grid-size")
-        return grid_size
+        return resolve_grid(grids)
+
+
+def resolve_grid(grids):
+    """Validate every available grid declaration, including a caller override."""
+    grid_size = None
+    for grid in grids:
+        if isinstance(grid, bool) or not isinstance(grid, (int, np.integer)) or grid <= 0:
+            raise ValueError("mesh_grid_size must be a positive integer")
+        if grid_size is not None and grid != grid_size:
+            raise ValueError("conflicting mesh_grid_size values")
+        grid_size = int(grid)
+    if grid_size is None:
+        raise ValueError("legacy checkpoints need an explicit --grid-size with python -m trellmlx.finishing")
+    return grid_size
