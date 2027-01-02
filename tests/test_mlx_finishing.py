@@ -91,3 +91,56 @@ def test_generator_sidecars_resolve_grid_and_conflicts(tmp_path, monkeypatch):
     (tmp_path / "mesh_raw.json").write_text('{"mesh_grid_size": true}')
     with pytest.raises(ValueError, match="positive integer"):
         pipeline.finish_checkpoints(tmp_path)
+
+
+def test_default_resume_uses_rebuilt_surface_and_records_source(tmp_path):
+    import json
+    import trimesh
+    from trellmlx.checkpoint import save_checkpoint
+
+    source, saved = tmp_path / 'source', tmp_path / 'saved'
+    mesh = trimesh.creation.box(extents=[.5] * 3)
+    save_checkpoint(source, 'mesh_raw', vertices=mesh.vertices.astype('f4'),
+                    faces=mesh.faces.astype('i4'), mesh_grid_size=16)
+    coords = np.indices((16, 16, 16), dtype=np.int32).reshape(3, -1).T
+    color = np.tile(np.array([.2, .5, .7, .3, .8, 1], 'f4'), (len(coords), 1))
+    save_checkpoint(source, 'texture', tex_coords_spatial=coords, tex_np=color, mesh_grid_size=16)
+    output = tmp_path / 'model.glb'
+    run = subprocess.run([sys.executable, 'generate.py', '--resume', str(source),
+                          '--output', str(output), '--save-checkpoints', str(saved),
+                          '--target-faces', '500', '--texture-size', '64'],
+                         capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr
+    result = trimesh.load(output, force='mesh', process=False)
+    assert 12 < len(result.faces) <= 500
+    assert not result.visual.material.doubleSided
+    assert result.visual.material.baseColorTexture.size == (64, 64)
+    with np.load(saved / 'final_glb.npz') as data:
+        route = json.loads(data['postprocess_route_json'].item())
+        assert route['finish'] == 'rebuild' and route['project_back'] == 0
+        assert route['reduction'] == 'visibility_and_spans'
+        assert 'mesh_raw.npz' in json.loads(data['resume_source_identity_json'].item())['files']
+    with np.load(saved / 'mesh_uv.npz') as uv:
+        assert len(uv['vmapping']) == len(uv['uvs'])
+    with np.load(saved / 'mesh_clean.npz') as geom:
+        assert len(geom['faces']) >= len(result.faces)
+
+
+def test_direct_cleanup_is_explicit_or_selected_by_legacy_options():
+    import generate
+    from argparse import Namespace
+
+    original = dict(finish=None, target_faces=200000, uv_method="auto", texture_backend="gpu",
+                    no_cleanup=False, simplify_first=False, keep_largest=False, no_hole_fill=False,
+                    reference_cleanup=False, qem_simplify=False, repair_exterior_surface=False)
+    assert generate._resolve_finish(Namespace(**original)) == 'rebuild'
+    assert generate._resolve_finish(Namespace(**{**original, 'finish': 'direct'})) == 'direct'
+    for key, value in dict(no_cleanup=True, keep_largest=True, simplify_first=True,
+                           repair_exterior_surface=True, reference_cleanup=True, target_faces=0,
+                           texture_backend="cpu", uv_method="cube", qem_simplify=True,
+                           no_hole_fill=True).items():
+        args = Namespace(**{**original, key: value})
+        assert generate._resolve_finish(args) == 'direct'
+        args.finish = "rebuild"
+        with pytest.raises(ValueError, match="direct"):
+            generate._resolve_finish(args)

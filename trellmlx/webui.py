@@ -67,6 +67,7 @@ class GenerateSettings:
     keep_largest: bool = False
     remove_background: bool = True
     quantize: int = 0
+    finish: str = "rebuild"
 
 
 @dataclass(frozen=True)
@@ -123,6 +124,14 @@ def _finish_flags(settings) -> list[str]:
     _whole("Texture size", settings.texture_size, 1)
     flags = ["--target-faces", str(settings.target_faces),
              "--texture-size", str(settings.texture_size)]
+    method = settings.finish if isinstance(settings, GenerateSettings) else "direct"
+    if method not in ("rebuild", "direct"):
+        raise ValueError("Choose a surface method.")
+    flags += ["--finish", method]
+    if method == "rebuild":
+        if not settings.target_faces:
+            raise ValueError("Rebuilding needs a positive face target. Choose Direct for 0.")
+        return flags
     if settings.simplify_first:
         flags.append("--simplify-first")
     if not settings.fill_holes:

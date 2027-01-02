@@ -41,26 +41,49 @@ def to_glb(vertices, faces, attrs, coords, *, grid_size, target_faces=1_000_000,
     projection retains the rebuilt shell. Appearance always transfers from
     the nearest point on the original surface, including at zero projection.
     """
-    if not mx.metal.is_available():
-        raise RuntimeError("MLX remeshing requires Apple Metal")
-    if (not all(isinstance(x, (int, np.integer)) and x > 0
-                for x in (grid_size, target_faces, texture_size))
-            or not math.isfinite(band) or band <= 0 or not 0 <= project_back <= 1):
-        raise ValueError("invalid grid, face target, texture size, band or projection")
-    notify = phase or (lambda name: None)
-    def record(name, **arrays):
-        if capture:
-            capture(name, arrays)
+    validate_appearance(attrs, coords, grid_size, texture_size)
+    v, f, source = rebuild_geometry(vertices, faces, grid_size=grid_size,
+                                    target_faces=target_faces, band=band,
+                                    project_back=project_back, capture=capture, phase=phase)
+    if phase:
+        phase("uv")
+    out_v, out_f, uv, vm, normals = unwrap(v, f)
+    if capture:
+        capture("uv", dict(vertices=out_v, faces=out_f, uvs=uv, vmaps=vm))
+        capture("normals", dict(normals=normals))
+    return bake_surface(source, out_v, out_f, uv, normals[vm], attrs, coords,
+                        grid_size=grid_size, texture_size=texture_size, phase=phase)
 
-    vertices, faces, attrs, coords = map(np.asarray, (vertices, faces, attrs, coords))
-    if (faces.dtype.kind not in 'iu' or not faces.size or faces.max() >= len(vertices)
-            or faces.min() < 0 or faces.max() > np.iinfo(np.int32).max):
-        raise ValueError("invalid mesh indices")
+
+def validate_appearance(attrs, coords, grid_size, texture_size):
+    if not isinstance(texture_size, (int, np.integer)) or texture_size <= 0:
+        raise ValueError("invalid texture size")
+    attrs, coords = np.asarray(attrs), np.asarray(coords)
     if (coords.dtype.kind not in 'iu' or not len(coords) or coords.shape != (len(attrs), 3)
             or coords.min() < 0 or coords.max() >= grid_size):
         raise ValueError("invalid sparse appearance coordinates")
     if attrs.shape != (len(coords), 6) or not np.isfinite(attrs).all():
         raise ValueError("expected six finite appearance channels")
+
+
+def rebuild_geometry(vertices, faces, *, grid_size, target_faces, band=1.,
+                     project_back=0., capture=None, phase=None):
+    """Return the reduced shell and the filled source needed to texture it."""
+    if not mx.metal.is_available():
+        raise RuntimeError("MLX remeshing requires Apple Metal")
+    if (not all(isinstance(x, (int, np.integer)) and x > 0
+                for x in (grid_size, target_faces))
+            or not math.isfinite(band) or band <= 0 or not 0 <= project_back <= 1):
+        raise ValueError("invalid grid, face target, band or projection")
+    notify = phase or (lambda name: None)
+    def record(name, **arrays):
+        if capture:
+            capture(name, arrays)
+
+    vertices, faces = np.asarray(vertices), np.asarray(faces)
+    if (faces.dtype.kind not in 'iu' or not faces.size or faces.max() >= len(vertices)
+            or faces.min() < 0 or faces.max() > np.iinfo(np.int32).max):
+        raise ValueError("invalid mesh indices")
     v, f = mx.array(vertices, mx.float32), mx.array(faces, mx.int32)
     notify("deep_bvh_preflight")
     verify_deep_bvh()
@@ -84,19 +107,33 @@ def to_glb(vertices, faces, attrs, coords, *, grid_size, target_faces=1_000_000,
     notify("simplify")
     v, f = simplify(v, f, target_faces)
     record("reduced", vertices=v, faces=f)
-    notify("uv")
-    out_v, out_f, uv, vm, normals = unwrap(v, f)
-    record("uv", vertices=out_v, faces=out_f, uvs=uv, vmaps=vm)
-    record("normals", normals=normals)
+    return v, f, (original_v, original_f, bvh)
+
+
+def bake_surface(source, out_v, out_f, uv, vertex_normals, attrs, coords, *,
+                 grid_size, texture_size, phase=None):
+    """Bake against the original, using normals indexed onto UV seams."""
+    original_v, original_f, bvh = source
+    notify = phase or (lambda name: None)
     texels, mask = bake(out_v, out_f, uv, original_v, original_f, bvh,
                         mx.array(attrs, mx.float32), mx.array(coords, mx.int32),
                         grid_size=grid_size, texture_size=texture_size, phase=notify)
     notify("material")
-    return textured_mesh(out_v, out_f, uv, normals[vm], np.asarray(texels), np.asarray(mask))
+    return textured_mesh(out_v, out_f, uv, vertex_normals, np.asarray(texels), np.asarray(mask))
 
 
 def finish_checkpoints(checkpoints, *, grid_size=None, **settings):
     """Read current checkpoints, or explicitly identify an older pair's grid."""
+    grid_size = checkpoint_grid(checkpoints, grid_size)
+    root = Path(checkpoints)
+    with np.load(root / 'mesh_raw.npz', allow_pickle=False) as mesh, \
+            np.load(root / 'texture.npz', allow_pickle=False) as texture:
+        return to_glb(mesh["vertices"], mesh["faces"], texture["tex_np"],
+                      texture["tex_coords_spatial"], grid_size=grid_size, **settings)
+
+
+def checkpoint_grid(checkpoints, grid_size=None):
+    """Resolve the shared grid from both checkpoint carriers and sidecars."""
     root = Path(checkpoints)
     with np.load(root / 'mesh_raw.npz', allow_pickle=False) as mesh, \
             np.load(root / 'texture.npz', allow_pickle=False) as texture:
@@ -121,5 +158,4 @@ def finish_checkpoints(checkpoints, *, grid_size=None, **settings):
             grid_size = int(grid)
         if grid_size is None:
             raise ValueError("legacy checkpoints need an explicit --grid-size")
-        return to_glb(mesh["vertices"], mesh["faces"], texture["tex_np"],
-                      texture["tex_coords_spatial"], grid_size=grid_size, **settings)
+        return grid_size

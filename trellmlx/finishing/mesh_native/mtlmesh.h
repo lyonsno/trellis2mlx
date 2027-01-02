@@ -16,6 +16,8 @@ namespace mtlmesh {
 
 class MtlMesh {
 public:
+    id<MTLBuffer> vertex_exposure = nil;
+    bool spans_classified = false;
     // Core geometry
     id<MTLBuffer> vertices;        // V * 12 bytes (packed_float3, 12-byte stride)
     id<MTLBuffer> faces;           // F * 12 bytes (packed_int3, 12-byte stride)

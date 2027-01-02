@@ -78,6 +78,7 @@ kernel void get_edge_collapse_cost_kernel(
     constant float& lambda_edge_length [[buffer(8)]],
     constant float& lambda_skinny [[buffer(9)]],
     device float* edge_collapse_costs [[buffer(10)]],
+    device const float* visibility [[buffer(11)]],
     uint tid [[thread_position_in_grid]]
 ) {
     if (tid >= (uint)E) return;
@@ -116,7 +117,12 @@ kernel void get_edge_collapse_cost_kernel(
     }
     if (num_tri > 0) skinny_cost /= num_tri;
     cost += lambda_skinny * skinny_cost * edge_length2;
-    edge_collapse_costs[tid] = cost;
+    float observed = max(visibility[e0], visibility[e1]);
+    float weight = 1.0f + 255.0f * min(1.0f, observed * 0.25f);
+    // Votes saturate at four views. The special value above the 26-view
+    // range defers two-ended spans, even where planar cost is zero.
+    // Keep the penalty finite so very small targets can still make progress.
+    edge_collapse_costs[tid] = cost * weight + (observed > 26.0f ? 1.0f : 0.0f);
 }
 
 // Pack float cost (upper 32 bits) + edge id (lower 32 bits) into ulong.
@@ -214,6 +220,7 @@ kernel void collapse_edges_kernel(
     constant float& collapse_thresh [[buffer(9)]],
     device int* vertices_kept [[buffer(10)]],
     device int* faces_kept [[buffer(11)]],
+    device float* visibility [[buffer(12)]],
     uint tid [[thread_position_in_grid]]
 ) {
     if (tid >= (uint)E) return;
@@ -245,6 +252,7 @@ kernel void collapse_edges_kernel(
     else if (!vert_is_boundary[e0] && vert_is_boundary[e1]) w0 = 0.0f;
     Vec3f v_new = v0 * w0 + v1 * (1.0f - w0);
     vertices[e0] = packed_float3(v_new.to_float3());
+    visibility[e0] = max(visibility[e0], visibility[e1]);
     vertices_kept[e1] = 0;
 
     // Remove shared faces, update remaining faces

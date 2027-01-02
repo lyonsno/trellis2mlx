@@ -262,11 +262,11 @@ def build_ui(queue, *, python, script, hf="hf", check_weights=True):
         settings = webui.PRESETS[name]
         return (_mode(settings), settings.steps, settings.target_faces, settings.texture_size,
                 settings.fill_holes, settings.repair_exterior, settings.simplify_first,
-                settings.keep_largest, settings.remove_background, settings.quantize)
+                settings.keep_largest, settings.remove_background, settings.quantize, settings.finish)
 
     def start_generation(image, more_views, seed, mode, steps, target_faces, texture_size,
                          fill_holes, repair_exterior, simplify_first, keep_largest,
-                         remove_background, quantize):
+                         remove_background, quantize, surface="rebuild"):
         try:
             if not image:
                 raise ValueError("Add an image first.")
@@ -284,7 +284,7 @@ def build_ui(queue, *, python, script, hf="hf", check_weights=True):
                 texture_size=_whole("Texture size", texture_size), fill_holes=bool(fill_holes),
                 repair_exterior=bool(repair_exterior), simplify_first=bool(simplify_first),
                 keep_largest=bool(keep_largest), remove_background=bool(remove_background),
-                quantize=_whole("Quantization", quantize))
+                quantize=_whole("Quantization", quantize), finish=surface)
             preset = next((name for name, known in webui.PRESETS.items()
                            if webui.replace(known, seed=settings.seed) == settings), None)
             run = webui.create_generate_run(runs_dir, settings, [image, *(more_views or [])],
@@ -351,8 +351,10 @@ def build_ui(queue, *, python, script, hf="hf", check_weights=True):
             run_dir = Path(source).parent
             target = (f"target {recipe.target_faces:,} faces" if recipe.target_faces
                       else "no face target")
-            note = (f"The values below are the ones `{run_dir.name}` was made with: {target}, "
-                    f"{recipe.texture_size} px maps.")
+            settings = webui.read_manifest(run_dir).get("settings", {})
+            prior = "Rebuild" if settings.get("finish") == "rebuild" else "Direct"
+            note = (f"`{run_dir.name}` used {prior} with {target} and "
+                    f"{recipe.texture_size} px maps. The method below is your new choice.")
             delivered = webui.glb_faces(run_dir / webui.OUTPUT_NAME)
             if delivered is not None:
                 note += f" Its model has {delivered:,} faces."
@@ -410,18 +412,24 @@ def build_ui(queue, *, python, script, hf="hf", check_weights=True):
                                           info="Sampling work per stage.")
                         target_faces = gr.Number(
                             preview.target_faces, label="Target faces", precision=0, minimum=0,
-                            info="Detail kept when simplifying. 0 keeps every face.")
+                            info="Use a positive count for Rebuild. Direct allows 0 to skip reduction.")
                         texture_size = gr.Dropdown(
                             TEXTURE_SIZES, value=preview.texture_size, label="Texture size",
                             allow_custom_value=True, info="Baked map resolution in pixels.")
-                        simplify_first = gr.Checkbox(preview.simplify_first, label="Simplify before cleanup",
-                                                     info="Much faster on large meshes.")
-                        fill_holes = gr.Checkbox(preview.fill_holes, label="Fill holes",
-                                                 info="Patches small openings; can add many faces.")
-                        repair_exterior = gr.Checkbox(preview.repair_exterior,
-                                                      label="Repair inside-out surfaces")
-                        keep_largest = gr.Checkbox(preview.keep_largest, label="Keep only the largest piece",
-                                                   info="Drops floors, floaters and extra objects.")
+                        surface = gr.Radio(
+                            [("Rebuild", "rebuild"), ("Direct", "direct")],
+                            value=preview.finish, label="Surface",
+                            info="Rebuild preserves visible details. Direct applies the older "
+                                 "cleanup controls to the decoded mesh.")
+                        with gr.Column(visible=False) as direct_options:
+                            simplify_first = gr.Checkbox(preview.simplify_first, label="Simplify before cleanup",
+                                                         info="Much faster on large meshes.")
+                            fill_holes = gr.Checkbox(preview.fill_holes, label="Fill holes",
+                                                     info="Patches small openings; can add many faces.")
+                            repair_exterior = gr.Checkbox(preview.repair_exterior,
+                                                          label="Repair inside-out surfaces")
+                            keep_largest = gr.Checkbox(preview.keep_largest, label="Keep only the largest piece",
+                                                       info="Drops floors, floaters and extra objects.")
                         remove_background = gr.Checkbox(
                             preview.remove_background, label="Remove the background",
                             info="An image that already has transparency keeps its own cutout.")
@@ -431,6 +439,9 @@ def build_ui(queue, *, python, script, hf="hf", check_weights=True):
                         more_views = gr.File(label="More views of the same object (optional)",
                                              file_count="multiple", file_types=["image"],
                                              type="filepath", height=120)
+                    gr.Markdown("Both presets rebuild the surface before simplifying. Allow extra time "
+                                "and memory for detailed meshes. Install Apple’s Command Line Tools "
+                                "before the first rebuild.")
                     gr.Markdown(MEMORY_NOTE.format(memory=webui.memory_gib()))
                     generate = gr.Button("Generate", variant="primary")
                 with gr.Tab("Refinish"):
@@ -444,28 +455,25 @@ def build_ui(queue, *, python, script, hf="hf", check_weights=True):
                                               "with --save-checkpoints.")
                     finish_note = gr.Markdown()
                     method = gr.Radio(
-                        [("Simplify and bake again", "refinish"),
-                         ("Rebuild the surface first (experimental)", "rebuild")],
-                        value="refinish", label="Method",
-                        info="Rebuilding can keep rounded features that turn angular when "
-                             "simplified. It makes its own surface, so it takes the face target "
-                             "and texture size but none of the cleanup switches. It needs "
-                             "Apple's Command Line Tools the first time.")
+                        [("Rebuild", "rebuild"), ("Direct", "refinish")],
+                        value="rebuild", label="Method",
+                        info="Rebuild needs a positive face target and Apple’s Command Line Tools. "
+                             "Choose Direct to reuse older cleanup settings.")
                     finishing = webui.FinishSettings()
                     finish_faces = gr.Number(finishing.target_faces, label="Target faces",
                                              precision=0, minimum=0)
                     finish_texture = gr.Dropdown(TEXTURE_SIZES, value=finishing.texture_size,
                                                  label="Texture size", allow_custom_value=True)
                     finish_simplify_first = gr.Checkbox(finishing.simplify_first,
-                                                        label="Simplify before cleanup")
-                    finish_fill_holes = gr.Checkbox(finishing.fill_holes, label="Fill holes")
+                                                        visible=False, label="Simplify before cleanup")
+                    finish_fill_holes = gr.Checkbox(finishing.fill_holes, visible=False, label="Fill holes")
                     finish_repair = gr.Checkbox(finishing.repair_exterior,
-                                                label="Repair inside-out surfaces")
+                                                visible=False, label="Repair inside-out surfaces")
                     finish_keep_largest = gr.Checkbox(finishing.keep_largest,
-                                                      label="Keep only the largest piece")
+                                                      visible=False, label="Keep only the largest piece")
                     project_back = gr.Slider(
-                        0, 1, value=0, step=0.05, label="Project back", visible=False,
-                        info="0 keeps the rebuilt shell; 1 pulls it onto the original surface.")
+                        0, 1, value=0, step=0.05, label="Project back",
+                        info="Leave at 0 to keep the rebuilt shell. 1 pulls it onto the original surface.")
                     finish = gr.Button("Refinish", variant="primary")
             with gr.Column(scale=7, min_width=420):
                 run = gr.Dropdown([], label="Run", elem_id="run-picked")
@@ -497,8 +505,10 @@ def build_ui(queue, *, python, script, hf="hf", check_weights=True):
         redraw(run.input)
         preset.input(apply_preset, preset,
                      [mode, steps, target_faces, texture_size, fill_holes, repair_exterior,
-                      simplify_first, keep_largest, remove_background, quantize],
+                      simplify_first, keep_largest, remove_background, quantize, surface],
                      **quiet)
+        surface.change(lambda method: gr.update(visible=method == "direct"),
+                       surface, direct_options, **quiet)
         new_seed.click(lambda: random.randrange(2**31), None, seed, **quiet)
 
         def queued(click):
@@ -509,7 +519,7 @@ def build_ui(queue, *, python, script, hf="hf", check_weights=True):
         queued(generate.click(
             start_generation,
             [image, more_views, seed, mode, steps, target_faces, texture_size, fill_holes,
-             repair_exterior, simplify_first, keep_largest, remove_background, quantize],
+             repair_exterior, simplify_first, keep_largest, remove_background, quantize, surface],
             run, **quiet))
         source.input(pick_source, source,
                      [finish_faces, finish_texture, finish_simplify_first, finish_fill_holes,

@@ -3,6 +3,7 @@
 #import "mtlmesh.h"
 #include <unistd.h>
 #include <cstdlib>
+#include "detail.h"
 #include <string>
 
 namespace mtlmesh {
@@ -725,6 +726,17 @@ std::tuple<int, int> MtlMesh::simplify_step(float lambda_edge_length, float lamb
 
     int V = num_verts, F = num_fcs, E = num_edges_;
 
+    if (!vertex_exposure) {
+        vertex_exposure = alloc(size_t(V)*sizeof(float));
+        MESH_CHECK(vertex_exposure, "exposure allocation failed");
+        exposed(PTR<float>(vertices), V, PTR<int>(faces), F, PTR<float>(vertex_exposure));
+    }
+    // At this scale the two-ring neighborhood begins to span fine wires.
+    // Classify once, while both ends still exist, before further reduction.
+    if (!spans_classified && F <= 200000) {
+        protect_spans(PTR<float>(vertices), V, PTR<int>(faces), F, PTR<float>(vertex_exposure));
+        spans_classified = true;
+    }
     // Step 1: Compute QEM per vertex
     auto qems = alloc(V * 40UL);  // QEM = 10 floats = 40 bytes
     CTX.dispatch("get_qem_kernel", [&](id<MTLComputeCommandEncoder> enc) {
@@ -750,6 +762,7 @@ std::tuple<int, int> MtlMesh::simplify_step(float lambda_edge_length, float lamb
         [enc setBytes:&lambda_edge_length length:sizeof(float) atIndex:8];
         [enc setBytes:&lambda_skinny length:sizeof(float) atIndex:9];
         [enc setBuffer:costs offset:0 atIndex:10];
+        [enc setBuffer:vertex_exposure offset:0 atIndex:11];
     }, E);
 
     // Step 3: Propagate minimum cost to faces — single-pass 64-bit atomicMin
@@ -798,6 +811,7 @@ std::tuple<int, int> MtlMesh::simplify_step(float lambda_edge_length, float lamb
         [enc setBytes:&threshold length:sizeof(float) atIndex:9];
         [enc setBuffer:vert_kept offset:0 atIndex:10];
         [enc setBuffer:face_kept offset:0 atIndex:11];
+        [enc setBuffer:vertex_exposure offset:0 atIndex:12];
     }, E);
 
     // Step 5: Compact vertices and faces using prefix-sum maps.
@@ -827,6 +841,10 @@ std::tuple<int, int> MtlMesh::simplify_step(float lambda_edge_length, float lamb
     int new_F = face_map[F];
     MESH_CHECK(new_V > 0 && new_V <= V && new_F > 0 && new_F <= F, "invalid collapse counts");
 
+    float* visibility = PTR<float>(vertex_exposure);
+    for (int i = 0; i < V; ++i) {
+        if (vk[i]) visibility[vert_map[i]] = visibility[i];
+    }
     // Compress vertices
     auto new_verts = alloc(new_V * 12UL);
     auto* vsrc = PTR<float>(vertices);

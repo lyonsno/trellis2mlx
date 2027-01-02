@@ -194,7 +194,8 @@ def test_preview_preset_is_the_readme_preview_recipe(tmp_path, monkeypatch):
     assert args.image == [str(tmp_path / "a.png")]
     assert (args.seed, args.steps, args.no_cascade) == (42, 8, True)
     assert (args.target_faces, args.texture_size) == (100_000, 512)
-    assert (args.simplify_first, args.no_hole_fill, args.repair_exterior_surface) == (True, True, True)
+    assert args.finish == "rebuild"
+    assert not (args.simplify_first or args.no_hole_fill or args.repair_exterior_surface)
     assert (args.keep_largest, args.no_rembg, args.quantize) == (False, False, 0)
     assert args.output == str(tmp_path / "o.glb")
     assert args.save_checkpoints == str(tmp_path / "ck")
@@ -211,14 +212,15 @@ def test_detailed_preset_is_the_readme_768_recipe(tmp_path, monkeypatch):
 
     assert (args.no_cascade, args.resolution, args.steps) == (False, 768, 12)
     assert (args.target_faces, args.texture_size) == (500_000, 4096)
-    assert (args.simplify_first, args.no_hole_fill, args.repair_exterior_surface) == (True, True, True)
+    assert args.finish == "rebuild"
+    assert not (args.simplify_first or args.no_hole_fill or args.repair_exterior_surface)
 
 
 def test_every_generation_control_reaches_the_real_parser(tmp_path, monkeypatch):
     import generate
 
     settings = webui.GenerateSettings(
-        seed=7, cascade=True, resolution=1024, steps=20, target_faces=250_000,
+        finish="direct", seed=7, cascade=True, resolution=1024, steps=20, target_faces=250_000,
         texture_size=2048, fill_holes=True, repair_exterior=False, simplify_first=False,
         keep_largest=True, remove_background=False, quantize=4)
     command = webui.generate_command(
@@ -253,6 +255,7 @@ def test_refinish_command_resumes_the_saved_run(tmp_path, monkeypatch):
                            "--output", str(tmp_path / "o.glb")]
     assert args.resume == str(source)
     assert args.image is None
+    assert args.finish == "direct"
     assert (args.target_faces, args.texture_size) == (50_000, 2048)
     assert (args.no_hole_fill, args.repair_exterior_surface, args.simplify_first) == (True, True, True)
     assert args.save_checkpoints == str(tmp_path / "ck") != args.resume
@@ -412,7 +415,7 @@ def test_a_refinish_run_records_its_source_and_keeps_its_own_outputs(tmp_path):
 def test_the_finishing_settings_of_a_saved_run_are_read_from_its_record(tmp_path):
     runs = tmp_path / "runs"
     detailed = webui.create_generate_run(
-        runs, webui.replace(webui.PRESETS["detailed"], keep_largest=True), [_image(tmp_path)],
+        runs, webui.replace(webui.PRESETS["detailed"], finish="direct", keep_largest=True), [_image(tmp_path)],
         python="python", script=GENERATE)
     checkpoints = runs / detailed["id"] / "checkpoints"
 
@@ -1792,7 +1795,7 @@ def test_refinish_starts_from_the_settings_of_the_saved_run_it_is_pointed_at(tmp
         blocks = app.build_ui(queue, python=sys.executable, script=FAKE, check_weights=False)
         pick, show_method = _callback(blocks, "pick_source"), _callback(blocks, "show_method")
         detailed = webui.create_generate_run(
-            runs, webui.replace(webui.PRESETS["detailed"], keep_largest=True),
+            runs, webui.replace(webui.PRESETS["detailed"], finish="direct", keep_largest=True),
             [_image(tmp_path)], python=sys.executable, script=FAKE)
         queue.submit(detailed)
         assert _wait(runs, queue, detailed["id"], {"succeeded", "failed"})[0] == "succeeded"
@@ -1837,3 +1840,18 @@ def test_run_manifests_are_json_a_person_can_read(tmp_path):
     text = (tmp_path / "runs" / run["id"] / "run.json").read_text()
     assert json.loads(text) == run
     assert "\n" in text
+
+
+def test_default_generation_and_refinishing_offer_rebuilt_geometry(tmp_path):
+    import app
+    queue = webui.JobQueue(tmp_path / 'runs', cwd=REPO)
+    try:
+        page = app.build_ui(queue, python=sys.executable, script=FAKE, check_weights=False)
+        options = {c["props"].get("label"): c["props"] for c in page.config["components"]
+                   if c["type"] == "radio"}
+        for key in ("Surface", "Method"):
+            assert options[key]["value"] == "rebuild"
+        assert _callback(page, "apply_preset")("preview")[-1] == "rebuild"
+        assert _callback(page, "apply_preset")("detailed")[-1] == "rebuild"
+    finally:
+        queue.close()

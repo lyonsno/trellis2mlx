@@ -84,3 +84,44 @@ def test_uv_preserves_source_ids_across_unused_vertices_and_degenerate_removal()
     assert normals.shape == v.shape
     np.testing.assert_array_equal(np.asarray(normals)[:len(header)], 0.)
     np.testing.assert_allclose(np.linalg.norm(np.asarray(normals)[vm], axis=1), 1., atol=1e-6)
+
+
+def test_outer_shell_gets_more_faces_than_occluded_copy():
+    import mlx.core as mx
+    import trimesh
+    from trellmlx.finishing.mesh import simplify
+
+    # Slightly smaller concentric copy. Both surfaces start at 1280 faces.
+    ball = trimesh.creation.icosphere(subdivisions=3, radius=.4)
+    v = np.concatenate([ball.vertices, ball.vertices * .98])
+    f = np.concatenate([ball.faces, ball.faces + len(ball.vertices)])
+    sv, sf = simplify(mx.array(v, mx.float32), mx.array(f, mx.int32), 1400)
+    mesh = trimesh.Trimesh(np.asarray(sv), np.asarray(sf), process=False)
+    inner, outer = sorted(mesh.split(only_watertight=False), key=lambda m: m.area)
+    assert len(outer.faces) > 2 * len(inner.faces)
+    assert len(sf) <= 1400
+
+
+def test_a_fine_span_keeps_its_middle_sections():
+    import mlx.core as mx
+    import trimesh
+    from trellmlx.finishing.mesh import simplify
+
+    # A skinny stem between two wide hubs. Measure true cross sections.
+    profile = [(0., -.36), (.06, -.36), (.06, -.31)]
+    profile.extend((.0025, t) for t in np.linspace(-.30, .30, 31))
+    profile += [(.06, .31), (.06, .36), (0., .36)]
+    stem = trimesh.creation.revolve(profile, sections=8)
+    ball = trimesh.creation.icosphere(subdivisions=3, radius=.15)
+    ball.apply_translation([.25, .25, 0])
+    mesh = stem + ball
+    v = mx.array(mesh.vertices, mx.float32)
+    f = mx.array(mesh.faces, mx.int32)
+    sv, sf = simplify(v, f, 850)
+    reduced = trimesh.Trimesh(np.asarray(sv), np.asarray(sf), process=False)
+    assert 0 < len(sf) <= 850
+    for z in (-.17, -.01, .17):
+        section = trimesh.intersections.mesh_plane(reduced, [0, 0, 1], [0, 0, z])
+        stem_pts = section[np.linalg.norm(section[:, 0, :2], axis=1) < .06]
+        assert len(stem_pts) >= 8
+        assert np.linalg.norm(stem_pts[:, :, :2], axis=2).min() > .002

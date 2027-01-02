@@ -522,8 +522,141 @@ def _apply_exterior_surface_repair(
     return repaired, receipt
 
 
+def _resolve_finish(args):
+    """Keep explicit pre-rebuild recipes reproducible without a silent fallback."""
+    direct = (args.target_faces == 0 or args.no_cleanup or args.no_hole_fill
+              or args.keep_largest or args.simplify_first or args.reference_cleanup
+              or args.repair_exterior_surface or args.qem_simplify
+              or args.texture_backend == "cpu" or args.uv_method != "auto")
+    if args.target_faces < 0:
+        raise ValueError("--target-faces must be nonnegative")
+    if direct and args.finish == "rebuild":
+        raise ValueError("use --finish direct with cleanup switches, zero target, "
+                         "custom UVs or CPU baking")
+    return args.finish or ("direct" if direct else "rebuild")
+
+
+def _finish_phase(name):
+    print(f"  Rebuild: {name}", flush=True)
+
+
+def _prepare_surface(args, vertices, faces, mesh_grid_size, turing_lut, turing_lut_sha256):
+    print(f"  Surface finish: {args.finish} (target {args.target_faces:,})", flush=True)
+    if args.finish == "rebuild":
+        from trellmlx.finishing.pipeline import rebuild_geometry
+        v, f, source = rebuild_geometry(vertices, faces, grid_size=mesh_grid_size,
+                                        target_faces=args.target_faces, phase=_finish_phase)
+        print(f"  Reduced to {len(f):,} faces", flush=True)
+        return np.asarray(v), np.asarray(f), source, None
+
+    vertices, faces = _cleanup_and_simplify_mesh(
+        vertices,
+        faces,
+        target_faces=args.target_faces,
+        no_cleanup=args.no_cleanup,
+        no_hole_fill=args.no_hole_fill,
+        keep_largest=args.keep_largest,
+        simplify_first=args.simplify_first,
+        reference_cleanup=args.reference_cleanup,
+        qem_simplify=args.qem_simplify,
+        qem_backend=args.qem_backend,
+        source_native_source_root=args.source_native_source_root,
+        source_native_python=args.source_native_python,
+        expected_source_native_commit=args.expected_source_native_commit,
+        source_native_turing_rsqrt_lut=turing_lut,
+        source_native_turing_rsqrt_lut_sha256=turing_lut_sha256,
+    )
+    faces, exterior_surface_receipt = _apply_exterior_surface_repair(
+        vertices,
+        faces,
+        enabled=args.repair_exterior_surface,
+        component_orientation_confidence=args.exterior_orientation_confidence,
+    )
+    return vertices, faces, None, exterior_surface_receipt
+
+
+def _unwrap_surface(args, vertices, faces):
+    t0 = time.perf_counter()
+    if args.finish == "rebuild":
+        from trellmlx.finishing.mesh import unwrap
+        uv_verts, uv_faces, uvs, vmapping, normals = unwrap(mx.array(vertices), mx.array(faces))
+        normals = normals[vmapping]
+        uv_verts, uv_faces, uvs, vmapping = map(np.asarray, (uv_verts, uv_faces, uvs, vmapping))
+        method_name = "metal_charts_xatlas"
+    else:
+        normals = None
+        unwrap_fn, method_name = _select_uv_method(args.uv_method, vertices, faces)
+        uv_verts, uv_faces, uvs, vmapping = unwrap_fn(vertices, faces)
+    print(f"  UV unwrap ({method_name}): {len(uv_verts):,}V {len(uv_faces):,}F "
+          f"({time.perf_counter()-t0:.1f}s)", flush=True)
+    return uv_verts, uv_faces, uvs, vmapping, normals, method_name
+
+
+def _bake_surface(args, source, uv_verts, uv_faces, uvs, vmapping, normals,
+                  tex_coords_spatial, tex_np, mesh_grid_size):
+    if args.finish == "rebuild":
+        from trellmlx.finishing.pipeline import bake_surface, validate_appearance
+        validate_appearance(tex_np, tex_coords_spatial, mesh_grid_size, args.texture_size)
+        return bake_surface(source, mx.array(uv_verts), mx.array(uv_faces), mx.array(uvs),
+                            normals, tex_np, tex_coords_spatial, grid_size=mesh_grid_size,
+                            texture_size=args.texture_size, phase=_finish_phase)
+
+    from trellmlx.texture_bake import bake_texture
+    # Bake PBR textures
+    base_color, metallic_roughness, alpha_mode = bake_texture(
+        uv_verts, uv_faces, uvs, vmapping,
+        tex_coords_spatial, tex_np, mesh_grid_size,
+        texture_size=args.texture_size,
+        backend=args.texture_backend,
+    )
+
+    # === Export ===
+    import trimesh
+    from trimesh.visual.material import PBRMaterial
+    from PIL import Image
+
+    # Swap Y and Z axes, invert Y for GLB compatibility (matches reference)
+    export_verts = uv_verts.copy()
+    export_verts[:, 1], export_verts[:, 2] = uv_verts[:, 2].copy(), -uv_verts[:, 1].copy()
+
+    # Flip UV V-coordinate for GLB
+    export_uvs = uvs.copy()
+    export_uvs[:, 1] = 1 - export_uvs[:, 1]
+
+    # Build vertex normals
+    mesh = trimesh.Trimesh(vertices=export_verts, faces=uv_faces, process=False)
+    normals = mesh.vertex_normals
+
+    material = PBRMaterial(
+        baseColorTexture=Image.fromarray(base_color),
+        baseColorFactor=np.array([255, 255, 255, 255], dtype=np.uint8),
+        metallicRoughnessTexture=Image.fromarray(metallic_roughness),
+        metallicFactor=1.0,
+        roughnessFactor=1.0,
+        alphaMode=alpha_mode,
+        doubleSided=True,
+    )
+
+    textured_mesh = trimesh.Trimesh(
+        vertices=export_verts,
+        faces=uv_faces,
+        vertex_normals=normals,
+        process=False,
+        visual=trimesh.visual.TextureVisuals(uv=export_uvs, material=material),
+    )
+    return textured_mesh
+
+
 def _postprocess_route(args, exterior_surface_receipt):
+    if args.finish == "rebuild":
+        return {
+            "finish": "rebuild", "band": 1., "project_back": 0.,
+            "reduction": "visibility_and_spans", "target_faces": args.target_faces,
+            "uv_method": "metal_charts_xatlas", "bake": "original_surface",
+            "texture_size": args.texture_size,
+        }
     return {
+        "finish": "direct",
         "reference_cleanup": bool(args.reference_cleanup),
         "component_filter": (
             "disabled" if args.no_cleanup else
@@ -1217,6 +1350,10 @@ def main():
                         help="Mesh resolution (default: 1024, matching reference cascade)")
     parser.add_argument("--max-tokens", type=int, default=49152,
                         help="Max tokens for HR SLat pass (reduces resolution if exceeded)")
+    parser.add_argument("--finish", choices=("rebuild", "direct"),
+                        help="Rebuild and rebake with MLX/Metal (default, requires Xcode Command "
+                             "Line Tools). Direct uses the old mesh. Cleanup switches, a zero "
+                             "face target, custom UVs or CPU baking select direct.")
     parser.add_argument("--target-faces", type=int, default=200_000,
                         help="Simplify mesh to this face count (0 to disable, default: 200K)")
     parser.add_argument("--steps", type=int, default=12,
@@ -1623,6 +1760,10 @@ def main():
                         help="RASI inner optimization steps (default: 0 = RASI disabled). "
                              "Set >0 to enable RASI source anchoring.")
     args = parser.parse_args()
+    try:
+        args.finish = _resolve_finish(args)
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.resume is not None and not args.resume.strip():
         # What --resume "$FOLDER" passes when the variable is unset. Treated as
         # no --resume, it would become a fresh generation.
@@ -1929,7 +2070,11 @@ def main():
 
             vertices = mesh_data["vertices"]
             faces = mesh_data["faces"]
-            mesh_grid_size = int(mesh_data["mesh_grid_size"])
+            if args.finish == "rebuild":
+                from trellmlx.finishing.pipeline import checkpoint_grid
+                mesh_grid_size = checkpoint_grid(args.resume)
+            else:
+                mesh_grid_size = int(mesh_data["mesh_grid_size"])
             tex_np = tex_data["tex_np"]
             tex_coords_spatial = tex_data["tex_coords_spatial"]
 
@@ -1939,30 +2084,8 @@ def main():
             t_total = time.perf_counter()
 
             # Re-run cleanup + simplification with current settings
-            vertices, faces = _cleanup_and_simplify_mesh(
-                vertices, faces,
-                target_faces=args.target_faces,
-                no_cleanup=args.no_cleanup,
-                no_hole_fill=args.no_hole_fill,
-                keep_largest=args.keep_largest,
-                simplify_first=args.simplify_first,
-                reference_cleanup=args.reference_cleanup,
-                qem_simplify=args.qem_simplify,
-                qem_backend=args.qem_backend,
-                source_native_source_root=args.source_native_source_root,
-                source_native_python=args.source_native_python,
-                expected_source_native_commit=args.expected_source_native_commit,
-                source_native_turing_rsqrt_lut=turing_lut,
-                source_native_turing_rsqrt_lut_sha256=turing_lut_sha256,
-            )
-            faces, exterior_surface_receipt = _apply_exterior_surface_repair(
-                vertices,
-                faces,
-                enabled=args.repair_exterior_surface,
-                component_orientation_confidence=(
-                    args.exterior_orientation_confidence
-                ),
-            )
+            vertices, faces, source, exterior_surface_receipt = _prepare_surface(
+                args, vertices, faces, mesh_grid_size, turing_lut, turing_lut_sha256)
             if args.save_checkpoints:
                 from trellmlx.checkpoint import save_checkpoint
                 save_checkpoint(args.save_checkpoints, "mesh_clean",
@@ -1984,12 +2107,8 @@ def main():
                 )
 
             # Jump straight to texture baking
-            from trellmlx.texture_bake import bake_texture
-            unwrap_fn, method_name = _select_uv_method(args.uv_method, vertices, faces)
-            t0 = time.perf_counter()
-            uv_verts, uv_faces, uvs, vmapping = unwrap_fn(vertices, faces)
-            print(f"  UV unwrap ({method_name}): {len(uv_verts):,}V {len(uv_faces):,}F "
-                  f"({time.perf_counter()-t0:.1f}s)", flush=True)
+            uv_verts, uv_faces, uvs, vmapping, normals, method_name = _unwrap_surface(
+                args, vertices, faces)
             if args.save_checkpoints:
                 from trellmlx.checkpoint import save_checkpoint
                 save_checkpoint(args.save_checkpoints, "mesh_uv",
@@ -2005,38 +2124,10 @@ def main():
                     output_path=args.output,
                 )
 
-            base_color, metallic_roughness, alpha_mode = bake_texture(
-                uv_verts, uv_faces, uvs, vmapping,
-                tex_coords_spatial, tex_np, mesh_grid_size,
-                texture_size=args.texture_size,
-                backend=args.texture_backend,
-            )
-
-            # Export
-            import trimesh
-            from trimesh.visual.material import PBRMaterial
-            from PIL import Image
-
             if len(uv_verts) > 0 and len(uv_faces) > 0:
-                export_verts = uv_verts.copy()
-                export_verts[:, 1], export_verts[:, 2] = uv_verts[:, 2].copy(), -uv_verts[:, 1].copy()
-                export_uvs = uvs.copy()
-                export_uvs[:, 1] = 1 - export_uvs[:, 1]
-                mesh = trimesh.Trimesh(vertices=export_verts, faces=uv_faces, process=False)
-                normals = mesh.vertex_normals
-
-                material = PBRMaterial(
-                    baseColorTexture=Image.fromarray(base_color),
-                    baseColorFactor=np.array([255, 255, 255, 255], dtype=np.uint8),
-                    metallicRoughnessTexture=Image.fromarray(metallic_roughness),
-                    metallicFactor=1.0, roughnessFactor=1.0,
-                    alphaMode=alpha_mode, doubleSided=True,
-                )
-                textured_mesh = trimesh.Trimesh(
-                    vertices=export_verts, faces=uv_faces,
-                    vertex_normals=normals, process=False,
-                    visual=trimesh.visual.TextureVisuals(uv=export_uvs, material=material),
-                )
+                textured_mesh = _bake_surface(
+                    args, source, uv_verts, uv_faces, uvs, vmapping, normals,
+                    tex_coords_spatial, tex_np, mesh_grid_size)
                 textured_mesh.export(args.output)
                 print(f"\n  Saved: {args.output} ({os.path.getsize(args.output)/1e6:.1f}MB)", flush=True)
                 if args.save_checkpoints:
@@ -3668,29 +3759,8 @@ def main():
             print("  Stop after stage: mesh_raw", flush=True)
             return
 
-    vertices, faces = _cleanup_and_simplify_mesh(
-        vertices,
-        faces,
-        target_faces=args.target_faces,
-        no_cleanup=args.no_cleanup,
-        no_hole_fill=args.no_hole_fill,
-        keep_largest=args.keep_largest,
-        simplify_first=args.simplify_first,
-        reference_cleanup=args.reference_cleanup,
-        qem_simplify=args.qem_simplify,
-        qem_backend=args.qem_backend,
-        source_native_source_root=args.source_native_source_root,
-        source_native_python=args.source_native_python,
-        expected_source_native_commit=args.expected_source_native_commit,
-        source_native_turing_rsqrt_lut=turing_lut,
-        source_native_turing_rsqrt_lut_sha256=turing_lut_sha256,
-    )
-    faces, exterior_surface_receipt = _apply_exterior_surface_repair(
-        vertices,
-        faces,
-        enabled=args.repair_exterior_surface,
-        component_orientation_confidence=args.exterior_orientation_confidence,
-    )
+    vertices, faces, source, exterior_surface_receipt = _prepare_surface(
+        args, vertices, faces, mesh_grid_size, turing_lut, turing_lut_sha256)
     if args.save_checkpoints:
         from trellmlx.checkpoint import save_checkpoint
         save_checkpoint(args.save_checkpoints, "mesh_clean",
@@ -3793,16 +3863,12 @@ def main():
         )
     # === Stage 6: Texture Baking ===
     print("\n=== Stage 6: Texture Baking ===", flush=True)
-    from trellmlx.texture_bake import uv_unwrap, uv_unwrap_cube, bake_texture
 
     tex_coords_spatial = np.array(tex_coords)[:, 1:4]  # drop batch dim
 
     # UV unwrap
-    unwrap_fn, method_name = _select_uv_method(args.uv_method, vertices, faces)
-    t0 = time.perf_counter()
-    uv_verts, uv_faces, uvs, vmapping = unwrap_fn(vertices, faces)
-    print(f"  UV unwrap ({method_name}): {len(uv_verts):,}V {len(uv_faces):,}F "
-          f"({time.perf_counter()-t0:.1f}s)", flush=True)
+    uv_verts, uv_faces, uvs, vmapping, normals, method_name = _unwrap_surface(
+        args, vertices, faces)
     if args.save_checkpoints:
         from trellmlx.checkpoint import save_checkpoint
         save_checkpoint(args.save_checkpoints, "mesh_uv",
@@ -3821,49 +3887,10 @@ def main():
             print("  Stop after stage: mesh_uv", flush=True)
             return
 
-    # Bake PBR textures
-    base_color, metallic_roughness, alpha_mode = bake_texture(
-        uv_verts, uv_faces, uvs, vmapping,
-        tex_coords_spatial, tex_np, mesh_grid_size,
-        texture_size=args.texture_size,
-        backend=args.texture_backend,
-    )
-
-    # === Export ===
-    import trimesh
-    from trimesh.visual.material import PBRMaterial
-    from PIL import Image
-
     if len(uv_verts) > 0 and len(uv_faces) > 0:
-        # Swap Y and Z axes, invert Y for GLB compatibility (matches reference)
-        export_verts = uv_verts.copy()
-        export_verts[:, 1], export_verts[:, 2] = uv_verts[:, 2].copy(), -uv_verts[:, 1].copy()
-
-        # Flip UV V-coordinate for GLB
-        export_uvs = uvs.copy()
-        export_uvs[:, 1] = 1 - export_uvs[:, 1]
-
-        # Build vertex normals
-        mesh = trimesh.Trimesh(vertices=export_verts, faces=uv_faces, process=False)
-        normals = mesh.vertex_normals
-
-        material = PBRMaterial(
-            baseColorTexture=Image.fromarray(base_color),
-            baseColorFactor=np.array([255, 255, 255, 255], dtype=np.uint8),
-            metallicRoughnessTexture=Image.fromarray(metallic_roughness),
-            metallicFactor=1.0,
-            roughnessFactor=1.0,
-            alphaMode=alpha_mode,
-            doubleSided=True,
-        )
-
-        textured_mesh = trimesh.Trimesh(
-            vertices=export_verts,
-            faces=uv_faces,
-            vertex_normals=normals,
-            process=False,
-            visual=trimesh.visual.TextureVisuals(uv=export_uvs, material=material),
-        )
+        textured_mesh = _bake_surface(
+            args, source, uv_verts, uv_faces, uvs, vmapping, normals,
+            tex_coords_spatial, tex_np, mesh_grid_size)
         textured_mesh.export(args.output)
         print(f"\n  Saved: {args.output} ({os.path.getsize(args.output)/1e6:.1f}MB)", flush=True)
         if args.save_checkpoints:
